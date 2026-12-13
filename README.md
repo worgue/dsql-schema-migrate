@@ -2,8 +2,9 @@
 
 Aurora DSQL 向けスキーマ管理ツール（psqldef diff + DSQL 方言変換 + 自前 applier）。
 
-Aurora DSQL は「PostgreSQL 互換」だが、FK 制約なし・`ON CONFLICT` なし・
-`CREATE INDEX ASYNC`・1 トランザクション 1 DDL など通常の PG と異なる制約が多く、
+Aurora DSQL は「PostgreSQL 互換」だが、`CREATE INDEX ASYNC`・1 トランザクション 1 DDL・
+制約付き `ADD COLUMN` 不可・外部キーの追加は `NOT VALID` + 非同期の検証のみ、など
+通常の PG と異なる制約が多く、
 既存のマイグレーションツールがそのまま使えない。dsql-schema-migrate は
 [psqldef](https://github.com/sqldef/sqldef) を **diff エンジンとしてのみ**使い、
 適用は 1 文ずつ autocommit の自前 applier で行うことでこの制約に適合する。
@@ -13,12 +14,15 @@ Aurora DSQL は「PostgreSQL 互換」だが、FK 制約なし・`ON CONFLICT` �
 - 信頼の源は `schema.sql`（素の PG 方言。psqldef export の正規形で管理する）
 - **diff 生成**: `migrations/` をローカル PostgreSQL の scratch DB に再生（baseline）し、
   `psqldef --dry-run` の出力を DSQL 方言へ機械変換する。変換できない文
-  （制約付き ADD COLUMN、ADD CONSTRAINT 等）は fail-loud で止まるので手書きに切り替える。
+  （制約付き ADD COLUMN、CHECK / UNIQUE の ADD CONSTRAINT 等）は fail-loud で止まるので
+  手書きに切り替える。外部キーの `ADD CONSTRAINT` は `NOT VALID` + `ALTER TABLE ASYNC ...
+  VALIDATE CONSTRAINT` の 2 文に変換する（[外部キー](#外部キー)）。
   `DROP CONSTRAINT` は baseline の catalog で制約の種別を確認し、DSQL で drop できると
-  実測済みの CHECK 制約だけ通す（PRIMARY KEY / UNIQUE は未実測のため止める）
+  実測済みの CHECK / UNIQUE / FOREIGN KEY 制約だけ通す（PRIMARY KEY は DSQL が拒否するため止める）
 - **適用**: applier が `migrations/*.sql` を 1 文ずつ autocommit で実行する
   （適用履歴は `schema_migrations` テーブル）。ローカル PG へは `CREATE INDEX ASYNC` を
-  同期 `CREATE INDEX` に変換して適用するため、テスト DB 構築と本番適用が同一コードになる
+  同期 `CREATE INDEX` に、`ALTER TABLE ASYNC ... VALIDATE CONSTRAINT` を同期の VALIDATE に変換して
+  適用するため、テスト DB 構築と本番適用が同一コードになる
 - baseline を「migrations/ の再生結果」にしているため、migrations と schema.sql の
   不整合は diff のたびに検査される
 
@@ -80,7 +84,7 @@ lib として使う場合のクレート名は `dsql_schema_migrate`。
 | `rename-table <old> <new>` | migrations/ + ローカル PG | `migrations/<ts>_rename_<old>_to_<new>.sql`（RENAME 形） |
 | `rebuild-lab` | schema.sql + ローカル PG | lab DB（entity 生成用） |
 | `export` | 接続先（lab または `--dsql`） | 正規形スキーマ（`--check` でドリフト検査） |
-| `status` | 接続先 env | `schema_migrations` / `sys.jobs`（ASYNC index） |
+| `status` | 接続先 env | `schema_migrations` / `sys.jobs`（非同期ジョブ）/ 未検証の外部キー |
 
 接続先は環境変数で解決する: `DATABASE_URL`（直接 URL）>
 `DSQL_HOST`（IAM 認証。`DSQL_USER` 既定 `admin`、リージョンは `AWS_REGION` 既定
@@ -88,17 +92,81 @@ lib として使う場合のクレート名は `dsql_schema_migrate`。
 
 ## 典型的なワークフロー
 
-1. `schema.sql` を編集する（FK / SERIAL は書かない。DSQL が受け付けない）
+1. `schema.sql` を編集する（SERIAL は書かない。DSQL が受け付けない。外部キーの書き方は
+   [外部キー](#外部キー)）
 2. `dsql-schema-migrate diff <name>` — baseline（migrations/ の再生結果）との差分から
    `migrations/<ts>_<name>.sql` が生成される。機械変換できない変更は fail-loud で
    止まるので、テーブル再作成パターン（新テーブル → データコピー → リネーム）を
    手書きする。破壊的変更（DROP TABLE 等）は既定でエラー。意図したものだけ `--enable-drop` を付ける
-   （CHECK 制約の `DROP CONSTRAINT` はデータ喪失がないため、ゲートなしで生成される）
+   （CHECK / UNIQUE / FOREIGN KEY 制約の `DROP CONSTRAINT` はデータ喪失がないため、ゲートなしで
+   生成される）
 3. 生成された migration をレビューする（runner への登録作業は不要。migrations/
    ディレクトリが正）
-4. `DSQL_HOST=<endpoint> dsql-schema-migrate apply` で適用 → `status` で
-   ASYNC index ジョブを確認 → `export --dsql --check` でドリフト検査
+4. `DSQL_HOST=<endpoint> dsql-schema-migrate apply` で適用（外部キーの検証ジョブは完了まで待つ）
+   → `status` で ASYNC index ジョブと未検証の外部キーを確認 → `export --dsql --check` でドリフト検査
 5. entity 生成が要るプロジェクトは `rebuild-lab` で lab DB を再構築してから生成する
+
+### 外部キー
+
+DSQL は 2026-08-26 に外部キー、2026-09-17 に partial index に対応した。partial index
+（`CREATE [UNIQUE] INDEX ... WHERE ...`）は他の index と同じく `CREATE INDEX ASYNC` になる。
+外部キーは次の形で扱う（以下の DSQL の挙動は 2026-12-13 に実測）。
+
+**schema.sql での書き方**: psqldef export の正規形どおり、すべての表・index の後ろに、
+名前付きの `ALTER TABLE ONLY` で 1 文ずつ書く（`ON UPDATE` / `ON DELETE` は `NO ACTION` でも書く。
+`export --write` の出力がこの形）:
+
+```sql
+ALTER TABLE ONLY "public"."child" ADD CONSTRAINT "child_parent_id_fkey" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id") ON UPDATE NO ACTION ON DELETE CASCADE;
+```
+
+- 外部キーを末尾に置くのは、`rebuild-lab` が schema.sql を上から実行するため（psqldef の export は
+  外部キーを表の直後に出すので、参照先の表より前に来ることがある。正規化が末尾へ移す）
+- 新しい表の CREATE TABLE の中に書いた外部キー（列の `REFERENCES` / `CONSTRAINT ... FOREIGN KEY`）も
+  変換は通るが、正規形ではないので `export --check` が違いを出す。相互に参照する表は
+  CREATE TABLE の中には書けない
+- **既存の表**の列に `REFERENCES` を書き足すと、psqldef が名前の無い `ADD FOREIGN KEY` を出すので
+  `diff` が止まる。上の名前付きの形で書く（列の追加と同時でもよい。`ADD COLUMN` → 外部キーの順に出る）
+- `MATCH FULL` 等と `ON DELETE SET NULL (列)` / `SET DEFAULT (列)` は止める（DSQL では通るが、
+  psqldef の export に出ないので `export --check` が違いを検出できない）
+
+**diff の出力**: 外部キー 1 つが 2 文になる。DSQL は `NOT VALID` なしの `ADD CONSTRAINT` と、
+`ASYNC` なしの `VALIDATE CONSTRAINT` を拒否する:
+
+```sql
+ALTER TABLE ONLY "public"."child" ADD CONSTRAINT "child_parent_id_fkey" FOREIGN KEY ("parent_id") REFERENCES "public"."parent" ("id") ON UPDATE NO ACTION ON DELETE CASCADE NOT VALID;
+
+ALTER TABLE ASYNC "public"."child" VALIDATE CONSTRAINT "child_parent_id_fkey";
+```
+
+1 文目の時点から新しい行・更新は検査される。2 文目は既存の行を検証するジョブを投げる。
+
+**apply**:
+
+- `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT`（手書きのものも含む）は、`sys.jobs` を見てジョブの完了まで
+  待つ（空の表でも 5〜10 秒。待ち時間に上限は無く、30 秒ごとに stderr に 1 行出す）。index の
+  `CREATE INDEX ASYNC` は従来どおり待たない
+- 違反する行があるとジョブが失敗し、`sys.jobs.details`（違反の内容）を付けて apply が止まる。
+  制約は NOT VALID のまま残る（新しい行は検査される）。行を直して `apply` を再実行すると、
+  VALIDATE からやり直す。検証中に中断して再実行しても、検証のジョブがもう 1 つ投げられるだけで害はない
+- 同じ migration で作った `CREATE UNIQUE INDEX ASYNC` の列を参照する外部キーは、index のジョブが
+  終わるまで DSQL が `42830` で拒否する。このときだけ、未完了の index 作成ジョブをすべて待って
+  同じ文を 1 回撃ち直す
+- `ADD CONSTRAINT ... NOT VALID` が成功した直後・進捗の記録前にプロセスが落ちると、再実行は
+  「制約が既にある」で止まる（1 文だけ再実行されうる既知の制約）。そのときは残った制約を手で
+  `ALTER TABLE ... DROP CONSTRAINT <name>` してから `apply` を再実行する
+- `status` は未検証（NOT VALID）の外部キーを一覧する（検証済みかどうかは export に出ないので、
+  `export --check` では分からない）
+
+**変更と削除**:
+
+- 外部キーの削除は `DROP CONSTRAINT`。参照先だった UNIQUE index を同じ diff で消す場合も、
+  外部キーの DROP が先に出る
+- 動作（`ON DELETE` 等）の変更は `DROP CONSTRAINT` → `ADD CONSTRAINT ... NOT VALID` → 検証の 3 文になる。
+  DROP から ADD までの間は検査が切れる
+- 他の表から参照されている表を手書きで再作成（新テーブル → データコピー → リネーム）するときは、
+  参照元の外部キーを先に `DROP CONSTRAINT` し、再作成の後で付け直す（参照されている表の
+  `DROP TABLE` は DSQL が拒否する）
 
 ### テーブルの rename
 
@@ -113,8 +181,9 @@ dsql-schema-migrate rename-table items things   # --table-schema で public 以�
 生成される文（DSQL で通ることを 2026-11-04 に sandbox クラスターで実測した順）:
 
 1. `ALTER TABLE "public"."items" RENAME TO "things"`
-2. PRIMARY KEY / UNIQUE 制約の `ALTER TABLE "public"."things" RENAME CONSTRAINT "items_pkey" TO "things_pkey"`
-   （背後の index 名も追随する）
+2. PRIMARY KEY / UNIQUE / FOREIGN KEY 制約の
+   `ALTER TABLE "public"."things" RENAME CONSTRAINT "items_pkey" TO "things_pkey"`
+   （PK / UNIQUE は背後の index 名も追随する。外部キーの RENAME CONSTRAINT は 2026-12-13 に実測）
 3. 残る index の `ALTER INDEX "public"."items_status_idx" RENAME TO "things_status_idx"`
 
 名前の追従は「`<old>_` で始まる名前の prefix を `<new>_` に置き換える」規則だけ
@@ -122,6 +191,9 @@ dsql-schema-migrate rename-table items things   # --table-schema で public 以�
 コメントに列挙する。**CHECK 制約は名前を変えない**（CHECK の `RENAME CONSTRAINT` は DSQL で
 未実測。per-table の名前空間なので衝突しない）。生成する名前が baseline に既にあれば止まる
 （ファイルは残さない）。
+
+他の表の外部キーから参照されている表も rename できる（参照は新しい名前に追随する）。参照元の
+外部キーには文を出さず、ファイル先頭の注記に「schema.sql の `REFERENCES` を新名に直す」と列挙する。
 
 生成後は schema.sql の該当テーブル・制約・index の名前を新名に直し（注記で「そのまま」と
 した名前は旧名のまま）、`diff` で**差分なし**になることを確認してから `apply` する。
@@ -151,7 +223,7 @@ dsql_schema_migrate::applier::apply_migrations(
 
 `just fmt` / `just lint` (clippy `-D warnings`) / `just test` を通す。unit test は
 ローカル PostgreSQL なしで動く。`diff` の結合テスト（`tests/`）と applier の DB テスト
-（チェックポイント再開・OCC 再試行）はローカル PG（`diff` は PATH の psqldef も）が要るため、
+（チェックポイント再開・OCC 再試行・検証ジョブの待ち）はローカル PG（`diff` は PATH の psqldef も）が要るため、
 `DSQL_SCHEMA_TEST_PG_HOST`（例: `127.0.0.1`。ユーザーは `DSQL_SCHEMA_TEST_PG_USER`、
 既定 `postgres`）を設定したときだけ走り、未設定なら skip する。CI では PostgreSQL service を立てて
 必ず走らせている。ビルドを伴う cargo は just のレシピ（または `scripts/vm-cargo.sh`）経由で回す

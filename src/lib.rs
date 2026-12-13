@@ -6,17 +6,22 @@
 //!   [`dsqlize::normalize_export`] に通した形で管理する）
 //! - diff 生成: migrations/ をローカル PG の scratch DB に再生（baseline）し、
 //!   `psqldef --dry-run` の出力を [`dsqlize`] で DSQL 方言へ機械変換する。
-//!   変換できない文（制約付き ADD COLUMN、ADD CONSTRAINT 等）は fail-loud で止まるので
-//!   手書きに切り替える。`DROP CONSTRAINT` は baseline の catalog で種別を確認し、
-//!   DSQL で drop できると実測済みの CHECK だけ通す（[`dsqlize::dsqlize_with_baseline`]）
+//!   変換できない文（制約付き ADD COLUMN、CHECK / UNIQUE の ADD CONSTRAINT 等）は fail-loud で
+//!   止まるので手書きに切り替える。外部キーの ADD CONSTRAINT は `NOT VALID` +
+//!   `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT` の 2 文に変換する。`DROP CONSTRAINT` は baseline の
+//!   catalog で種別を確認し、DSQL で drop できると実測済みの CHECK / UNIQUE / FOREIGN KEY だけ通す
+//!   （[`dsqlize::dsqlize_with_baseline`]）
 //! - 適用: [`applier`] が migrations/*.sql を 1 文ずつ autocommit で実行する
 //!   （DSQL は 1 トランザクション 1 DDL。適用履歴は `schema_migrations` テーブル）。
 //!   OCC 競合（`OC001` 等。ASYNC index ジョブと次の DDL の衝突）は失敗した文だけを
-//!   指数バックオフで再試行する。
-//!   ローカル PG へは `CREATE INDEX ASYNC` を同期 `CREATE INDEX` に変換して適用するため、
+//!   指数バックオフで再試行する。外部キーの検証ジョブは完了まで待ち、失敗は `sys.jobs` の
+//!   details を付けて止まる。
+//!   ローカル PG へは `CREATE INDEX ASYNC` と `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT` を同期の
+//!   文に変換して適用するため、
 //!   テスト DB 構築と本番適用が同一コードになる
 //! - テーブル rename: psqldef の diff は DROP + CREATE と見るため、[`rename`] が baseline の
-//!   catalog から RENAME 形（テーブル → PK / UNIQUE 制約 → index）の migration を機械生成する
+//!   catalog から RENAME 形（テーブル → PK / UNIQUE / FOREIGN KEY 制約 → index）の migration を
+//!   機械生成する
 //!
 //! baseline を「git HEAD の schema.sql」ではなく「migrations/ の再生結果」にしているのは、
 //! migrations ⊕ 生成 diff = schema.sql の整合が diff のたびに検査されるようにするため

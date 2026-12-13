@@ -6,12 +6,17 @@
 //! 実測済みの RENAME 形だけで migration を組み立てる:
 //!
 //! 1. `ALTER TABLE <old> RENAME TO <new>`
-//! 2. PRIMARY KEY / UNIQUE 制約の `ALTER TABLE <new> RENAME CONSTRAINT <old>_x TO <new>_x`
-//!    （背後の index 名も追随する）
+//! 2. PRIMARY KEY / UNIQUE / FOREIGN KEY 制約の
+//!    `ALTER TABLE <new> RENAME CONSTRAINT <old>_x TO <new>_x`（PK / UNIQUE は背後の index 名も追随する）
 //! 3. 残る index の `ALTER INDEX <old>_x RENAME TO <new>_x`
 //!
 //! （2026-11-04 に worgue の sandbox クラスターで 1〜3 がこの順で通ることを実測。
-//! `RENAME CONSTRAINT` で PK 名を変えると背後の index 名も追随し、行データは保持された）
+//! `RENAME CONSTRAINT` で PK 名を変えると背後の index 名も追随し、行データは保持された。
+//! 外部キーの `RENAME CONSTRAINT` と、他の表から参照されている表の `RENAME TO`（参照は新しい名前に
+//! 追随する）は 2026-12-13 に使い捨てのクラスターで実測）
+//!
+//! 他の表の外部キーから参照されている表では、参照元の制約は変えない（参照は追随する）。
+//! schema.sql の `REFERENCES` を新しい名前に直す必要があるので、[`referencing_notes`] が注記を出す。
 //!
 //! 名前の追従は「`<old>_` で始まる名前の prefix を `<new>_` に置き換える」規則だけ
 //! （PG / psqldef の自動命名 `<table>_pkey` / `<table>_<col>_key` と同じ形）。規則に
@@ -105,6 +110,7 @@ pub fn plan(
         let kind = match contype.as_str() {
             "p" => "PRIMARY KEY",
             "u" => "UNIQUE",
+            "f" => "FOREIGN KEY",
             "c" => {
                 if follow(name, old, new).is_some() {
                     notes.push(format!(
@@ -158,6 +164,47 @@ pub fn plan(
         notes,
         new_names,
     })
+}
+
+/// 対象のテーブルを参照している外部キー（`(参照元のテーブル, 制約名)`）についての注記を作る。
+/// 参照は rename に追随するので文は出さないが、schema.sql の `REFERENCES` は手で直す必要がある。
+pub fn referencing_notes(old: &str, new: &str, referencing: &[(String, String)]) -> Vec<String> {
+    referencing
+        .iter()
+        .map(|(table, name)| {
+            format!(
+                "テーブル {table} の外部キー {name} が {old} を参照しています (参照は rename に\
+                 追随するので文は出していません。schema.sql では、この外部キーの REFERENCES を \
+                 {new} に直すこと)"
+            )
+        })
+        .collect()
+}
+
+/// baseline で、対象のテーブルを参照している外部キーを `(参照元のテーブル, 制約名)` で返す
+/// （対象のテーブル自身の自己参照を含む。テーブル名 → 制約名の順）。
+pub async fn load_referencing_foreign_keys(
+    db: &DatabaseConnection,
+    schema: &str,
+    table: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT s.relname AS source, c.conname AS name FROM pg_constraint c \
+             JOIN pg_class t ON c.confrelid = t.oid \
+             JOIN pg_namespace n ON t.relnamespace = n.oid \
+             JOIN pg_class s ON c.conrelid = s.oid \
+             WHERE c.contype = 'f' AND n.nspname = $1 AND t.relname = $2 \
+             ORDER BY s.relname, c.conname",
+            [schema.to_owned().into(), table.to_owned().into()],
+        ))
+        .await
+        .context("baseline の pg_constraint (参照元の外部キー) を引けませんでした")?;
+    rows.iter()
+        .map(|r| Ok((r.try_get("", "source")?, r.try_get("", "name")?)))
+        .collect::<Result<Vec<(String, String)>, sea_orm::DbErr>>()
+        .context("pg_constraint の読み取りに失敗")
 }
 
 /// migration ファイルの本文を組み立てる（`diff` の出力と同じ形: 先頭コメント + 空行区切りの文）。

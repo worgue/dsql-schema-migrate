@@ -10,7 +10,16 @@
 //! - 適用済み管理は `schema_migrations` テーブル（version = ファイル名）。全文成功時に
 //!   初めて記録し、進捗行を消す。diff 用 baseline 再生では `record_history=false` で
 //!   履歴・進捗テーブルを作らない
-//! - 非 DSQL（ローカル PG）へは `CREATE INDEX ASYNC` を同期 `CREATE INDEX` に変換する
+//! - 非 DSQL（ローカル PG）へは `CREATE INDEX ASYNC` を同期 `CREATE INDEX` に、
+//!   `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT` を同期の `ALTER TABLE ... VALIDATE CONSTRAINT` に変換する
+//! - **外部キーの検証ジョブを待つ**: DSQL の `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT` は job_id を
+//!   返してすぐ戻る。applier は `sys.jobs` を見てジョブの完了まで待ち、失敗したら `details`
+//!   （違反の内容）を付けて止まる。進捗の記録は完了の後なので、原因の行を直して再実行すると
+//!   VALIDATE からやり直す（制約は NOT VALID のまま残っており、撃ち直せる）。
+//!   index の `CREATE INDEX ASYNC` のジョブは待たない（`status` で確認する）
+//! - **作成中の UNIQUE index を参照する外部キー**: DSQL は、ジョブが終わっていない
+//!   `CREATE UNIQUE INDEX ASYNC` の列を参照する外部キーを `42830` で拒否する。この SQLSTATE のときだけ、
+//!   未完了の index 作成ジョブの完了を待って同じ文を 1 回撃ち直す
 //! - **OCC 競合の文単位再試行**: DSQL は楽観的同時実行制御なので、`CREATE INDEX ASYNC` の
 //!   ジョブが schema を更新している最中に次の DDL を出すと `OC001`（schema has been updated
 //!   by another transaction）で落ちる（新しいクラスターに多数の DDL を続けて流す初回
@@ -90,11 +99,60 @@ pub fn split_statements(sql: &str) -> Vec<String> {
     statements
 }
 
-/// DSQL 方言の文をローカル PG 用に変換する（ASYNC index → 同期 index）。
+/// DSQL 方言の文をローカル PG 用に変換する（ASYNC index → 同期 index、
+/// `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT` → 同期の VALIDATE）。
 pub fn to_local_pg(stmt: &str) -> String {
-    stmt.replace("CREATE UNIQUE INDEX ASYNC", "CREATE UNIQUE INDEX")
-        .replace("CREATE INDEX ASYNC", "CREATE INDEX")
+    let stmt = stmt
+        .replace("CREATE UNIQUE INDEX ASYNC", "CREATE UNIQUE INDEX")
+        .replace("CREATE INDEX ASYNC", "CREATE INDEX");
+    if !is_async_validate(&stmt) {
+        return stmt;
+    }
+    // is_async_validate が真なので、本体の先頭は `ALTER TABLE ASYNC`（大文字小文字・空白は任意）
+    let start = stmt.len() - sql_body(&stmt).len();
+    let lower = stmt[start..].to_ascii_lowercase();
+    let Some(pos) = lower.find("async") else {
+        return stmt;
+    };
+    let (head, tail) = stmt.split_at(start + pos);
+    format!("{head}{}", tail["async".len()..].trim_start())
 }
+
+/// 文の先頭のコメント行（`--`）と空行を飛ばした本体。
+/// [`split_statements`] は文の前のコメントを文に付けたまま返すため、種別の判定はこれを通す。
+fn sql_body(stmt: &str) -> &str {
+    let mut rest = stmt;
+    loop {
+        let trimmed = rest.trim_start();
+        if !trimmed.starts_with("--") {
+            return trimmed;
+        }
+        rest = trimmed.split_once('\n').map_or("", |(_, after)| after);
+    }
+}
+
+/// `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT ...` か（大文字小文字・空白の数は問わない。
+/// 手書きの migration も対象にするため、`diff` の生成表記に限らない）。
+pub fn is_async_validate(stmt: &str) -> bool {
+    let mut words = sql_body(stmt).split_whitespace();
+    let mut next_is = |want: &str| words.next().is_some_and(|w| w.eq_ignore_ascii_case(want));
+    if !(next_is("alter") && next_is("table") && next_is("async")) {
+        return false;
+    }
+    let rest: Vec<String> = words.map(str::to_ascii_lowercase).collect();
+    rest.windows(2)
+        .any(|w| w[0] == "validate" && w[1] == "constraint")
+}
+
+/// 参照先に一意制約が無い（`invalid_foreign_key`）。DSQL は、作成中（ジョブ未完了）の
+/// `CREATE UNIQUE INDEX ASYNC` の列を参照する外部キーにもこれを返す（2026-12-13 に実測）。
+pub const INVALID_FOREIGN_KEY_SQLSTATE: &str = "42830";
+
+/// ジョブの状態を見に行く間隔の上限（最初は 1 秒で、1 秒ずつ延ばす）。
+const JOB_POLL_MAX: Duration = Duration::from_secs(5);
+
+/// ジョブを待っている間、この間隔で stderr に 1 行出す。
+const JOB_REPORT_EVERY: Duration = Duration::from_secs(30);
 
 /// OCC 競合として文単位で再試行する SQLSTATE。
 ///
@@ -139,11 +197,23 @@ async fn execute_with_retries(
     sql: &str,
     max_retries: u32,
 ) -> anyhow::Result<()> {
-    let head = sql.lines().next().unwrap_or("");
+    with_occ_retries(sql, max_retries, || async {
+        db.execute_unprepared(sql).await.map(|_| ())
+    })
+    .await
+}
+
+/// `op`（1 文の実行）を、OCC 競合なら `max_retries` 回まで [`occ_backoff`] で待ってやり直す。
+async fn with_occ_retries<T, F, Fut>(sql: &str, max_retries: u32, mut op: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, DbErr>>,
+{
+    let head = sql_body(sql).lines().next().unwrap_or("");
     let mut retry = 0;
     loop {
-        let err = match db.execute_unprepared(sql).await {
-            Ok(_) => return Ok(()),
+        let err = match op().await {
+            Ok(value) => return Ok(value),
             Err(err) => err,
         };
         let occ = sqlstate_of(&err).filter(|code| is_occ_conflict(code));
@@ -172,6 +242,127 @@ async fn execute_with_retries(
 
 async fn execute(db: &DatabaseConnection, sql: &str) -> anyhow::Result<()> {
     execute_with_retries(db, sql, OCC_MAX_RETRIES).await
+}
+
+/// DSQL で `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT` を実行し、検証ジョブの完了まで待つ。
+///
+/// DSQL は job_id を 1 行返す。既に検証済みの制約なら行を返さない（= 成功。待つものが無い）。
+async fn validate_and_wait(db: &DatabaseConnection, sql: &str) -> anyhow::Result<()> {
+    let rows = with_occ_retries(sql, OCC_MAX_RETRIES, || {
+        db.query_all_raw(Statement::from_string(db.get_database_backend(), sql))
+    })
+    .await?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    let job_id: String = row
+        .try_get_by_index(0)
+        .context("VALIDATE CONSTRAINT が返した job_id を読めません")?;
+    let head = sql_body(sql).lines().next().unwrap_or("").to_owned();
+    wait_for_job(db, &job_id, &head).await.with_context(|| {
+        format!(
+            "外部キーの検証に失敗しました (制約は NOT VALID のまま残っています。原因の行を直して\
+             再実行すると、この文からやり直します): {head}"
+        )
+    })
+}
+
+/// `sys.jobs` を見て、ジョブ `job_id` の完了まで待つ。待ち時間に上限は置かない
+/// （検証・index 作成の所要は表の大きさ次第）。[`JOB_REPORT_EVERY`] ごとに stderr へ 1 行出す。
+///
+/// 失敗（`failed` / `cancelled`）・知らない status・ジョブの行が無いときは、`details` を付けて Err。
+pub async fn wait_for_job(db: &DatabaseConnection, job_id: &str, what: &str) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
+    let mut reported = started;
+    let mut interval = Duration::from_secs(1);
+    loop {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                "SELECT status::text AS status, details::text AS details FROM sys.jobs WHERE job_id = $1",
+                [job_id.to_owned().into()],
+            ))
+            .await
+            .with_context(|| format!("sys.jobs からジョブ {job_id} の状態を読めません"))?;
+        let Some(row) = row else {
+            anyhow::bail!("ジョブ {job_id} が sys.jobs にありません ({what})");
+        };
+        let status: String = row.try_get("", "status")?;
+        let details: Option<String> = row.try_get("", "details")?;
+        match status.as_str() {
+            "completed" => return Ok(()),
+            "submitted" | "processing" => {}
+            other => anyhow::bail!(
+                "ジョブ {job_id} が完了しませんでした (status = {other}, details = {})",
+                details.as_deref().unwrap_or("なし")
+            ),
+        }
+        if reported.elapsed() >= JOB_REPORT_EVERY {
+            reported = std::time::Instant::now();
+            eprintln!(
+                "ジョブ {job_id} の完了を待っています ({} 秒経過, status = {status}): {what}",
+                started.elapsed().as_secs()
+            );
+        }
+        tokio::time::sleep(interval).await;
+        interval = (interval + Duration::from_secs(1)).min(JOB_POLL_MAX);
+    }
+}
+
+/// 未完了の index 作成ジョブをすべて待つ（[`INVALID_FOREIGN_KEY_SQLSTATE`] のときの撃ち直しの前段）。
+/// ジョブの失敗はここでは Err にしない（撃ち直した文のエラーで止まる）。
+async fn wait_for_index_builds(db: &DatabaseConnection) -> anyhow::Result<()> {
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT job_id::text AS job_id FROM sys.jobs \
+             WHERE job_type = 'INDEX_BUILD' AND status IN ('submitted', 'processing')",
+        ))
+        .await
+        .context("sys.jobs から未完了の index 作成ジョブを読めません")?;
+    for row in rows {
+        let job_id: String = row.try_get("", "job_id")?;
+        if let Err(err) = wait_for_job(db, &job_id, "index の作成").await {
+            eprintln!("index の作成ジョブが完了しませんでした: {err:#}");
+        }
+    }
+    Ok(())
+}
+
+/// migration の 1 文を実行する。DSQL では、外部キーの検証は完了まで待ち、作成中の UNIQUE index を
+/// 参照して拒否された文は index の完了を待って 1 回だけ撃ち直す。
+async fn apply_statement(db: &DatabaseConnection, stmt: &str, is_dsql: bool) -> anyhow::Result<()> {
+    if !is_dsql {
+        return execute(db, stmt).await;
+    }
+    let run = || async {
+        if is_async_validate(stmt) {
+            validate_and_wait(db, stmt).await
+        } else {
+            execute(db, stmt).await
+        }
+    };
+    let err = match run().await {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    let invalid_fk = err
+        .downcast_ref::<DbErr>()
+        .and_then(sqlstate_of)
+        .is_some_and(|code| code == INVALID_FOREIGN_KEY_SQLSTATE);
+    if !invalid_fk {
+        return Err(err);
+    }
+    eprintln!(
+        "外部キーの参照先に一意制約が見つかりません ({INVALID_FOREIGN_KEY_SQLSTATE})。\
+         作成中の index の完了を待って 1 回だけ撃ち直します"
+    );
+    wait_for_index_builds(db).await?;
+    run().await.context(
+        "作成中の index の完了を待って撃ち直しましたが、外部キーの参照先に一意制約がありません \
+         (参照先の列に PRIMARY KEY / UNIQUE があるか、index の作成ジョブが失敗していないかを \
+         status で確認してください)",
+    )
 }
 
 /// SQL 文字列リテラルに埋め込む値をエスケープする（version = ファイル名。
@@ -276,7 +467,7 @@ pub async fn apply_migrations(
             } else {
                 to_local_pg(&stmt)
             };
-            execute(db, &stmt).await?;
+            apply_statement(db, &stmt, opts.is_dsql).await?;
             if opts.record_history {
                 set_progress(db, &migration.version, i + 1).await?;
             }
@@ -339,6 +530,45 @@ mod tests {
             to_local_pg("CREATE TABLE t (id uuid)"),
             "CREATE TABLE t (id uuid)"
         );
+    }
+
+    #[test]
+    fn to_local_pg_は_async_validate_を同期に変換する() {
+        assert_eq!(
+            to_local_pg("ALTER TABLE ASYNC \"public\".\"c\" VALIDATE CONSTRAINT \"c_p_fkey\""),
+            "ALTER TABLE \"public\".\"c\" VALIDATE CONSTRAINT \"c_p_fkey\""
+        );
+        // 先頭のコメント・小文字・余分な空白 (手書き) でも外す。コメントの中の async は残す
+        assert_eq!(
+            to_local_pg("-- async で検証する\nalter table  async  c validate constraint f"),
+            "-- async で検証する\nalter table  c validate constraint f"
+        );
+        // ASYNC の無い ALTER TABLE・"async" という名前の表は変えない
+        for stmt in [
+            "ALTER TABLE \"public\".\"c\" ADD CONSTRAINT f FOREIGN KEY (p) REFERENCES p (id) NOT VALID",
+            "ALTER TABLE \"async\" VALIDATE CONSTRAINT f",
+            "ALTER TABLE c RENAME TO async",
+        ] {
+            assert_eq!(to_local_pg(stmt), stmt);
+        }
+    }
+
+    #[test]
+    fn is_async_validate_は検証の文だけ真() {
+        assert!(is_async_validate(
+            "ALTER TABLE ASYNC \"public\".\"c\" VALIDATE CONSTRAINT \"f\""
+        ));
+        assert!(is_async_validate(
+            "-- コメント\n\n-- もう 1 行\nalter table async only c\n  validate constraint f"
+        ));
+        assert!(!is_async_validate("ALTER TABLE c VALIDATE CONSTRAINT f"));
+        assert!(!is_async_validate("CREATE INDEX ASYNC i ON c (p)"));
+        assert!(!is_async_validate(
+            "ALTER TABLE ASYNC c ADD COLUMN validate text"
+        ));
+        assert!(!is_async_validate(
+            "-- ALTER TABLE ASYNC c VALIDATE CONSTRAINT f"
+        ));
     }
 
     #[test]
@@ -534,6 +764,211 @@ mod tests {
         assert_eq!(progress_count(&db, "v1").await, None);
 
         cleanup(&db).await;
+    }
+
+    /// `sys.jobs` の代わりの表を手元の PG に作り、ジョブの待ち方を確かめる
+    /// （DSQL の `sys.jobs` のうち applier が読む列だけ）。job_id は実行ごとに固有。
+    async fn fake_jobs(db: &DatabaseConnection) -> String {
+        // 並行するテストが同時に作ると `IF NOT EXISTS` でも catalog の一意制約で落ちることがある。
+        // 落ちた側は、相手が作り終えた後にもう一度撃てば通る
+        for sql in [
+            "CREATE SCHEMA IF NOT EXISTS sys",
+            "CREATE TABLE IF NOT EXISTS sys.jobs (job_id text NOT NULL PRIMARY KEY, \
+             status text NOT NULL, details text, job_type text NOT NULL)",
+        ] {
+            if execute(db, sql).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                execute(db, sql).await.unwrap();
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("job_{}_{nanos}", std::process::id())
+    }
+
+    async fn put_job(
+        db: &DatabaseConnection,
+        id: &str,
+        job_type: &str,
+        status: &str,
+        details: &str,
+    ) {
+        execute(
+            db,
+            &format!(
+                "INSERT INTO sys.jobs (job_id, status, details, job_type) \
+                 VALUES ('{id}', '{status}', NULLIF('{details}', ''), '{job_type}')"
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// `delay` 後にジョブを完了にする（待っている側が見に来る間に状態が変わる状況を作る）。
+    fn complete_later(db: &DatabaseConnection, id: &str, delay: Duration) {
+        let (db, id) = (db.clone(), id.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            execute(
+                &db,
+                &format!("UPDATE sys.jobs SET status = 'completed' WHERE job_id = '{id}'"),
+            )
+            .await
+            .unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn 検証ジョブは完了まで待ち_失敗は_details_つきで止まる() {
+        let Some(db) = test_db().await else {
+            return;
+        };
+        let prefix = fake_jobs(&db).await;
+        let id = |name: &str| format!("{prefix}_{name}");
+
+        // 完了済み・途中で完了・失敗・行なし・知らない status
+        put_job(&db, &id("done"), "VALIDATE_CONSTRAINT", "completed", "").await;
+        wait_for_job(&db, &id("done"), "t").await.unwrap();
+
+        put_job(&db, &id("slow"), "VALIDATE_CONSTRAINT", "submitted", "").await;
+        complete_later(&db, &id("slow"), Duration::from_millis(1500));
+        let started = std::time::Instant::now();
+        wait_for_job(&db, &id("slow"), "t").await.unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(1400),
+            "完了を待っていない"
+        );
+
+        put_job(
+            &db,
+            &id("bad"),
+            "VALIDATE_CONSTRAINT",
+            "failed",
+            "violates foreign key",
+        )
+        .await;
+        let err = wait_for_job(&db, &id("bad"), "t")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("failed") && err.contains("violates foreign key"),
+            "{err}"
+        );
+
+        let err = wait_for_job(&db, &id("missing"), "t")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sys.jobs にありません"), "{err}");
+
+        put_job(&db, &id("odd"), "VALIDATE_CONSTRAINT", "paused", "").await;
+        let err = wait_for_job(&db, &id("odd"), "t")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("paused"), "{err}");
+
+        // VALIDATE の文が job_id を返す場合 (DSQL の応答を SELECT で模す): 完了なら成功、
+        // 失敗なら details と再開の案内つきで止まる
+        validate_and_wait(&db, &format!("SELECT '{}'", id("done")))
+            .await
+            .unwrap();
+        let err = validate_and_wait(&db, &format!("SELECT '{}'", id("bad")))
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("violates foreign key"), "{err}");
+        assert!(err.contains("NOT VALID のまま"), "{err}");
+        // 行を返さない場合 (DSQL では検証済みの制約) は成功
+        validate_and_wait(&db, "SELECT 1 WHERE false")
+            .await
+            .unwrap();
+
+        execute(
+            &db,
+            &format!("DELETE FROM sys.jobs WHERE job_id LIKE '{prefix}%'"),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// 42830 (参照先に一意制約が無い) は、未完了の index 作成ジョブを待って 1 回だけ撃ち直す。
+    /// 「何回目で通るか」は sequence で数える (RAISE で巻き戻らない)。
+    #[tokio::test]
+    async fn 作成中の_index_を参照する外部キーは_index_の完了を待って_1_回撃ち直す() {
+        let Some(db) = test_db().await else {
+            return;
+        };
+        let prefix = fake_jobs(&db).await;
+        let seq = format!("cp_fk_seq_{}", std::process::id());
+        execute(&db, &format!("DROP SEQUENCE IF EXISTS {seq}"))
+            .await
+            .unwrap();
+        execute(&db, &format!("CREATE SEQUENCE {seq}"))
+            .await
+            .unwrap();
+        let rejected_until = |n: u32| {
+            format!(
+                "DO $$ BEGIN IF nextval('{seq}') < {n} THEN \
+                 RAISE EXCEPTION 'there is no unique constraint matching given keys' \
+                 USING ERRCODE = '42830'; END IF; END $$"
+            )
+        };
+
+        // 1 回目は拒否、index のジョブが終わった後の 2 回目で通る
+        let job = format!("{prefix}_index");
+        put_job(&db, &job, "INDEX_BUILD", "submitted", "").await;
+        complete_later(&db, &job, Duration::from_millis(1500));
+        let started = std::time::Instant::now();
+        apply_statement(&db, &rejected_until(2), true)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(1400),
+            "index を待っていない"
+        );
+        assert_eq!(
+            count(&db, &format!("SELECT last_value AS c FROM {seq}")).await,
+            2
+        );
+
+        // 撃ち直しても拒否されるなら、案内つきで止まる (撃ち直しは 1 回だけ)
+        execute(&db, &format!("ALTER SEQUENCE {seq} RESTART"))
+            .await
+            .unwrap();
+        let err = apply_statement(&db, &rejected_until(100), true)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("撃ち直しました"), "{err}");
+        assert_eq!(
+            count(&db, &format!("SELECT last_value AS c FROM {seq}")).await,
+            2
+        );
+        // DSQL でなければ撃ち直さない
+        execute(&db, &format!("ALTER SEQUENCE {seq} RESTART"))
+            .await
+            .unwrap();
+        assert!(
+            apply_statement(&db, &rejected_until(100), false)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            count(&db, &format!("SELECT last_value AS c FROM {seq}")).await,
+            1
+        );
+
+        execute(&db, &format!("DROP SEQUENCE {seq}")).await.unwrap();
+        execute(
+            &db,
+            &format!("DELETE FROM sys.jobs WHERE job_id LIKE '{prefix}%'"),
+        )
+        .await
+        .unwrap();
     }
 
     /// OCC 競合を模した文（SQLSTATE OC001 を RAISE する DO ブロック）が、再試行の途中で

@@ -8,6 +8,31 @@ Cargo.toml の version を上げること（semver。1.0 未満は minor が bre
 
 ## [Unreleased]
 
+- feature: 外部キーと partial index に対応 (tsumugi からの依頼。DSQL は 2026-08-26 に外部キー、
+  2026-09-17 に partial index に対応した)。DSQL の挙動は 2026-12-13 に使い捨てのクラスターで実測し、
+  CLI で apply → status → `export --dsql --check` → 変更・削除 → rename-table を通しで確かめた
+  (psqldef は v3.11.26)
+  - `diff`: 名前付きの `ALTER TABLE ONLY ... ADD CONSTRAINT <name> FOREIGN KEY ...` を、
+    `... NOT VALID` と `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT <name>` の 2 文に変換する
+    (DSQL は `NOT VALID` なしの追加と `ASYNC` なしの検証を拒否する)。新しい表の CREATE TABLE の中の
+    外部キーも通す。外部キーの `DROP CONSTRAINT` を通す。止める形: 名前の無い `ADD FOREIGN KEY`
+    (既存の表の列に `REFERENCES` を書き足した場合)、`NOT VALID` 付き、`MATCH ...`、
+    `SET NULL (列)` / `SET DEFAULT (列)` (後の 2 つは psqldef の export に出ない)
+  - `apply`: DSQL では `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT` のジョブを完了まで待つ。失敗は
+    `sys.jobs.details` を付けて止まり、行を直して再実行すると VALIDATE からやり直す。作成中の
+    `CREATE UNIQUE INDEX ASYNC` を参照して `42830` で拒否された文は、index 作成ジョブの完了を待って
+    1 回だけ撃ち直す。ローカル PG への再生では `ALTER TABLE ASYNC` の `ASYNC` を外す
+  - `export`: 正規形で外部キーをすべての表・index の後ろへ移す (schema.sql を上から実行できる順。
+    `rebuild-lab` が通る)。**外部キーの無い schema の出力は変わらない**
+  - `rename-table`: 外部キーの名前も `<old>_` → `<new>_` で追従する。他の表から参照されている表は、
+    参照元の外部キーを注記に出す (参照は rename に追随する)
+  - `status`: `sys.jobs` をジョブの種類ごとに出し、未検証 (NOT VALID) の外部キーを一覧する
+  - lib: `dsqlize::dsqlize` / `dsqlize_with_baseline` の出力は、外部キー 1 文につき 2 文になる
+    (型は同じ)。`dsqlize::check_drop_constraint_type` が `f` を通す。`applier::is_async_validate` /
+    `wait_for_job`、`rename::load_referencing_foreign_keys` / `referencing_notes` を追加
+  - 既知の制約: `ADD CONSTRAINT ... NOT VALID` の成功直後・進捗の記録前にプロセスが落ちると、
+    再実行は「制約が既にある」で止まる (残った制約を手で DROP して再実行する。README の「外部キー」)
+
 - chore: この repo の開発環境から DSQL の実機を使えるようにした。DDL の可否などの実測は、使い捨ての
   クラスターで行う。crate と CLI の挙動に変更はない
 - chore: 開発用のビルドの回し方を変更。just のレシピ (`build` / `test` / `lint` / `target-gc`) は

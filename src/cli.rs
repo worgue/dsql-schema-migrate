@@ -7,7 +7,7 @@
 //! | `rebuild-lab` | schema.sql + ローカル PG | lab DB（entity 生成用） |
 //! | `rename-table <old> <new>` | migrations/（baseline 再生用）+ ローカル PG | `migrations/<ts>_rename_<old>_to_<new>.sql`（RENAME 形） |
 //! | `export` | 接続先（lab または --dsql） | 正規形スキーマ（stdout / --write。--check でドリフト検査） |
-//! | `status` | 接続先 env | stdout（schema_migrations / sys.jobs） |
+//! | `status` | 接続先 env | stdout（schema_migrations / sys.jobs / 未検証の外部キー） |
 
 use std::path::{Path, PathBuf};
 
@@ -241,7 +241,7 @@ async fn diff(
             parsed.skipped.join("\n")
         );
     }
-    // DROP CONSTRAINT の種別 (CHECK / UNIQUE のみ可) は baseline (= scratch DB) の catalog で判定する。
+    // DROP CONSTRAINT の種別 (PRIMARY KEY は不可) は baseline (= scratch DB) の catalog で判定する。
     // ファイル書き出しより前に完了する (止まったときに migration を残さない)
     let statements = dsqlize::dsqlize_with_baseline(&db, &parsed.statements).await?;
     if statements.is_empty() {
@@ -306,7 +306,10 @@ async fn rename_table(
                  schema.sql に書いた新しい名前ではなく、migrations で作られた現在の名前を指定してください"
             )
         })?;
-    let plan = rename::plan(table_schema, old, new, &catalog)?;
+    let mut plan = rename::plan(table_schema, old, new, &catalog)?;
+    let referencing = rename::load_referencing_foreign_keys(&db, table_schema, old).await?;
+    plan.notes
+        .extend(rename::referencing_notes(old, new, &referencing));
     // 衝突はファイル書き出しより前に検査する (止まったときに migration を残さない)
     let taken = rename::existing_relations(&db, table_schema, &plan.new_names).await?;
     if !taken.is_empty() {
@@ -363,7 +366,9 @@ async fn apply(migrations_dir: &Path) -> anyhow::Result<()> {
             println!("適用: {version}");
         }
         if source.is_dsql() {
-            println!("注意: ASYNC index はバックグラウンドで作成されます (status で確認)");
+            println!(
+                "注意: ASYNC index はバックグラウンドで作成されます (status で確認)。外部キーの検証は完了済みです"
+            );
         }
     }
     Ok(())
@@ -453,17 +458,44 @@ async fn status() -> anyhow::Result<()> {
         let rows = db
             .query_all_raw(Statement::from_string(
                 backend,
-                "SELECT status::text AS status, count(*) AS count FROM sys.jobs GROUP BY status",
+                "SELECT job_type::text AS job_type, status::text AS status, count(*) AS count \
+                 FROM sys.jobs GROUP BY job_type, status ORDER BY job_type, status",
             ))
             .await?;
-        println!("sys.jobs (ASYNC index ジョブ):");
+        println!("sys.jobs (非同期ジョブ):");
         if rows.is_empty() {
             println!("  (なし)");
         }
         for row in rows {
+            let job_type: String = row.try_get("", "job_type")?;
             let status: String = row.try_get("", "status")?;
             let count: i64 = row.try_get("", "count")?;
-            println!("  {status}: {count}");
+            println!("  {job_type} {status}: {count}");
+        }
+    }
+    // 未検証 (NOT VALID) の外部キーは export に出ないので、ここで見せる。検証ジョブが失敗したまま
+    // 残っている・手で NOT VALID のまま足した、のどちらも「既存の行は検査されていない」状態
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            backend,
+            "SELECT n.nspname::text AS schema, t.relname::text AS table, c.conname::text AS name \
+             FROM pg_constraint c \
+             JOIN pg_class t ON c.conrelid = t.oid \
+             JOIN pg_namespace n ON t.relnamespace = n.oid \
+             WHERE c.contype = 'f' AND NOT c.convalidated \
+             ORDER BY n.nspname, t.relname, c.conname",
+        ))
+        .await
+        .context("pg_constraint から未検証の外部キーを読めません")?;
+    if !rows.is_empty() {
+        println!("未検証 (NOT VALID) の外部キー (既存の行は検査されていません):");
+        for row in rows {
+            let schema: String = row.try_get("", "schema")?;
+            let table: String = row.try_get("", "table")?;
+            let name: String = row.try_get("", "name")?;
+            println!(
+                "  {schema}.{table} / {name}  (検証: ALTER TABLE ASYNC \"{schema}\".\"{table}\" VALIDATE CONSTRAINT \"{name}\")"
+            );
         }
     }
     Ok(())
