@@ -46,7 +46,8 @@ pub struct RenamePlan {
     pub statements: Vec<String>,
     /// 名前を変えなかった制約・index についての注記（ファイル先頭のコメントに出す）
     pub notes: Vec<String>,
-    /// この plan が新たに作る relation 名（新テーブル名・改名後の制約 / index 名）。
+    /// この plan が新たに作る relation 名（新テーブル名・改名後の PK / UNIQUE 制約と index の名前。
+    /// 外部キーの名前は relation ではないので含めない）。
     /// 呼び出し元が baseline との衝突を検査する
     pub new_names: Vec<String>,
 }
@@ -139,7 +140,23 @@ pub fn plan(
                     quote_ident(name),
                     quote_ident(&renamed)
                 ));
-                new_names.push(renamed);
+                if contype == "f" {
+                    // 外部キーの名前は表の中の制約名で、relation (表 / index) の名前とは別の
+                    // 名前空間。衝突は同じ表の制約とだけ起こるので、ここで検査する
+                    // (PK / UNIQUE は背後に同名の index を持つので relation として検査する)
+                    if catalog
+                        .constraints
+                        .iter()
+                        .any(|(other, _)| *other == renamed)
+                    {
+                        bail!(
+                            "外部キー {name} の改名先 {renamed} が、同じテーブルの制約として既にあります。\
+                             先にどちらかの制約を手で改名してください"
+                        );
+                    }
+                } else {
+                    new_names.push(renamed);
+                }
             }
             None => notes.push(keep(&format!("{kind} 制約"), name)),
         }
@@ -323,6 +340,40 @@ mod tests {
                 .collect(),
             indexes: indexes.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn 外部キーは名前を追従し_衝突は同じ表の制約とだけ検査する() {
+        let p = plan(
+            "public",
+            "child",
+            "kid",
+            &catalog(&[("child_parent_id_fkey", "f"), ("child_pkey", "p")], &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            p.statements[1],
+            "ALTER TABLE \"public\".\"kid\" RENAME CONSTRAINT \"child_parent_id_fkey\" TO \"kid_parent_id_fkey\""
+        );
+        // 外部キーの名前は relation ではないので、relation の衝突検査には渡さない
+        assert_eq!(p.new_names, ["kid", "kid_pkey"]);
+
+        // 同じ表に改名先と同じ名前の制約が残る場合は、生成の前に止める
+        let err = plan(
+            "public",
+            "child",
+            "kid",
+            &catalog(
+                &[("child_parent_id_fkey", "f"), ("kid_parent_id_fkey", "f")],
+                &[],
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("kid_parent_id_fkey") && err.contains("既にあります"),
+            "{err}"
+        );
     }
 
     #[test]

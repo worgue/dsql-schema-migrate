@@ -108,40 +108,83 @@ pub fn to_local_pg(stmt: &str) -> String {
     if !is_async_validate(&stmt) {
         return stmt;
     }
-    // is_async_validate が真なので、本体の先頭は `ALTER TABLE ASYNC`（大文字小文字・空白は任意）
-    let start = stmt.len() - sql_body(&stmt).len();
-    let lower = stmt[start..].to_ascii_lowercase();
-    let Some(pos) = lower.find("async") else {
-        return stmt;
-    };
-    let (head, tail) = stmt.split_at(start + pos);
-    format!("{head}{}", tail["async".len()..].trim_start())
+    // is_async_validate が真なので、3 語目が ASYNC。その語と後ろの空白を外す
+    let (start, end) = sql_words(&stmt)[2];
+    format!("{}{}", &stmt[..start], stmt[end..].trim_start())
 }
 
-/// 文の先頭のコメント行（`--`）と空行を飛ばした本体。
-/// [`split_statements`] は文の前のコメントを文に付けたまま返すため、種別の判定はこれを通す。
+/// 文の先頭のコメント（`--` の行と `/* ... */`）と空行を飛ばした本体。
+/// [`split_statements`] は文の前のコメントを文に付けたまま返すため、先頭行の表示はこれを通す。
 fn sql_body(stmt: &str) -> &str {
-    let mut rest = stmt;
-    loop {
-        let trimmed = rest.trim_start();
-        if !trimmed.starts_with("--") {
-            return trimmed;
-        }
-        rest = trimmed.split_once('\n').map_or("", |(_, after)| after);
+    match sql_words(stmt).first() {
+        Some(&(start, _)) => &stmt[start..],
+        None => "",
     }
 }
 
-/// `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT ...` か（大文字小文字・空白の数は問わない。
-/// 手書きの migration も対象にするため、`diff` の生成表記に限らない）。
-pub fn is_async_validate(stmt: &str) -> bool {
-    let mut words = sql_body(stmt).split_whitespace();
-    let mut next_is = |want: &str| words.next().is_some_and(|w| w.eq_ignore_ascii_case(want));
-    if !(next_is("alter") && next_is("table") && next_is("async")) {
-        return false;
+/// 文を空白区切りの語に分け、各語のバイト範囲を返す。コメント（`--` から行末、`/* ... */`）は
+/// 語に含めず、区切りとして扱う。引用識別子（`"..."`）の中の空白やコメント記号では区切らない。
+///
+/// 種別の判定をコメントの書き方に左右させないためのもの（`/* 説明 */ ALTER TABLE ASYNC ...` を
+/// 検証の文と見なせないと、ジョブの完了を待たずに進捗を記録してしまう）。
+fn sql_words(stmt: &str) -> Vec<(usize, usize)> {
+    let bytes = stmt.as_bytes();
+    let mut words = Vec::new();
+    let mut word_start: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let comment_len = if rest.starts_with(b"--") {
+            Some(rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len()))
+        } else if rest.starts_with(b"/*") {
+            Some(
+                rest.windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(rest.len(), |end| end + 2),
+            )
+        } else {
+            None
+        };
+        if let Some(len) = comment_len {
+            if let Some(start) = word_start.take() {
+                words.push((start, i));
+            }
+            i += len;
+        } else if bytes[i] == b'"' {
+            // 引用識別子は閉じ引用符まで 1 語の一部（`""` は閉じて開くだけなので結果は同じ）
+            word_start.get_or_insert(i);
+            i += 1 + bytes[i + 1..]
+                .iter()
+                .position(|&b| b == b'"')
+                .map_or(bytes.len() - i - 1, |end| end + 1);
+        } else if bytes[i].is_ascii_whitespace() {
+            if let Some(start) = word_start.take() {
+                words.push((start, i));
+            }
+            i += 1;
+        } else {
+            word_start.get_or_insert(i);
+            i += 1;
+        }
     }
-    let rest: Vec<String> = words.map(str::to_ascii_lowercase).collect();
-    rest.windows(2)
-        .any(|w| w[0] == "validate" && w[1] == "constraint")
+    if let Some(start) = word_start {
+        words.push((start, bytes.len()));
+    }
+    words
+}
+
+/// `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT ...` か（大文字小文字・空白の数・コメントの有無は
+/// 問わない。手書きの migration も対象にするため、`diff` の生成表記に限らない）。
+pub fn is_async_validate(stmt: &str) -> bool {
+    let words: Vec<String> = sql_words(stmt)
+        .into_iter()
+        .map(|(start, end)| stmt[start..end].to_ascii_lowercase())
+        .collect();
+    words.len() > 3
+        && words[..3] == ["alter", "table", "async"]
+        && words[3..]
+            .windows(2)
+            .any(|w| w[0] == "validate" && w[1] == "constraint")
 }
 
 /// 参照先に一意制約が無い（`invalid_foreign_key`）。DSQL は、作成中（ジョブ未完了）の
@@ -543,6 +586,11 @@ mod tests {
             to_local_pg("-- async で検証する\nalter table  async  c validate constraint f"),
             "-- async で検証する\nalter table  c validate constraint f"
         );
+        // ブロックコメントが前にあっても外す。コメントの中の ASYNC は残す
+        assert_eq!(
+            to_local_pg("/* ASYNC で検証 */ ALTER TABLE /* x */ ASYNC c VALIDATE CONSTRAINT f"),
+            "/* ASYNC で検証 */ ALTER TABLE /* x */ c VALIDATE CONSTRAINT f"
+        );
         // ASYNC の無い ALTER TABLE・"async" という名前の表は変えない
         for stmt in [
             "ALTER TABLE \"public\".\"c\" ADD CONSTRAINT f FOREIGN KEY (p) REFERENCES p (id) NOT VALID",
@@ -569,6 +617,22 @@ mod tests {
         assert!(!is_async_validate(
             "-- ALTER TABLE ASYNC c VALIDATE CONSTRAINT f"
         ));
+        // ブロックコメントが前・途中にあっても検証の文と見なす (見なせないと待たずに進む)
+        for stmt in [
+            "/* 既存の行を検証 */ ALTER TABLE ASYNC c VALIDATE CONSTRAINT f",
+            "/* 複数行\n   -- の中 */\n-- 行コメント\nALTER TABLE ASYNC c VALIDATE /* 説明 */ CONSTRAINT f",
+            "ALTER/**/TABLE/**/ASYNC c VALIDATE -- 行末\n CONSTRAINT f",
+        ] {
+            assert!(is_async_validate(stmt), "検証の文のはず: {stmt}");
+        }
+        // コメントの中だけ・引用識別子の中だけに語がある文は違う
+        for stmt in [
+            "/* ALTER TABLE ASYNC c VALIDATE CONSTRAINT f */ SELECT 1",
+            "ALTER TABLE ASYNC c RENAME TO \"validate constraint\"",
+            "ALTER TABLE \"x\" /* ASYNC */ VALIDATE CONSTRAINT f",
+        ] {
+            assert!(!is_async_validate(stmt), "検証の文ではない: {stmt}");
+        }
     }
 
     #[test]
