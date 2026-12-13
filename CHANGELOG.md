@@ -8,6 +8,8 @@ Cargo.toml の version を上げること（semver。1.0 未満は minor が bre
 
 ## [Unreleased]
 
+- chore: この repo の開発環境から DSQL の実機を使えるようにした。DDL の可否などの実測は、使い捨ての
+  クラスターで行う。crate と CLI の挙動に変更はない
 - chore: 開発用のビルドの回し方を変更。just のレシピ (`build` / `test` / `lint` / `target-gc`) は
   cargo を `scripts/vm-cargo.sh` 経由で呼び、forge VM の中では 1 本ずつ・メモリと実行時間の上限つきで
   走らせる (CI と host ではそのまま cargo を呼ぶ)。`scripts/ship.sh` を共通の参照実装の写しに

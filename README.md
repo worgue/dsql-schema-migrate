@@ -184,9 +184,9 @@ scripts/vm-cargo.sh build --release --locked --target aarch64-unknown-linux-musl
 target/aarch64-unknown-linux-musl/release/dsql-schema-migrate --version
 ```
 
-DSQL 本体（AWS）はこの repo の開発環境には無い。DSQL 固有の挙動（DDL が通るか等）の実測は、
-DSQL の sandbox を持つ消費側 project に feedback で手順を書いて依頼し、結果をコード内コメントと
-CHANGELOG に「どの project の sandbox で何日に実測」として残す（固有情報は書かない）。
+DSQL 固有の挙動（DDL が通るか等）は、この repo の dev 環境（AWS）に使い捨てのクラスターを作って
+実測し、終わったら消す（`aws dsql create-cluster` / `delete-cluster`）。結果はコード内コメントと
+CHANGELOG に「何日に実測」として残す（エンドポイント等の固有情報は書かない）。
 
 ## License
 

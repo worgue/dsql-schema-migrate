@@ -1,10 +1,5 @@
 project_name = "dsql-schema-migrate"
-kits = ["core", "rust", "llmcore", "claude", "codex", "just", "depot"]
-[[mounts]]
-type = "overlay"
-path = "target"
-managed = "rust"
-
+kits = ["core", "rust", "llmcore", "claude", "codex", "just", "depot", "aws"]
 [[mounts]]
 type = "inject"
 source = ".forge/vm/.claude/settings.local.json"
