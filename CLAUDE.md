@@ -24,9 +24,14 @@ Aurora DSQL 向けスキーマ管理 crate。この repo 専用の開発環境�
   （version・CHANGELOG・`:bookmark: X.Y.Z リリース` commit・dev への push）、main の ff と
   tag の push は人間が host で `just ship-prod` を実行して行う（deploy の代わりにリリースする
   prod 昇格。LLM は main と tag を push しない）。手順は `docs/releasing.md`
-- 編集後は必ず `cargo fmt` / `cargo clippy --all-targets -- -D warnings` / `cargo test` を
-  通すこと（unit test はローカル PostgreSQL なしで動く）。VM では `just lint` / `just test` 経由で
-  回すと、肥大した `target/` を前段で GC する（`just target-gc`。`TARGET_GC=never` で無効化）
+- 編集後は必ず `just fmt` / `just lint` / `just test` を通すこと（unit test はローカル
+  PostgreSQL なしで動く）。CI と同じく fmt・clippy (`-D warnings`)・test を回す
+- **ビルドを伴う cargo (`build` / `test` / `clippy` / `check` / `run`) は just のレシピ経由で回し、
+  素の `cargo` を撃たない**。レシピは cargo を `scripts/vm-cargo.sh` 経由で呼び、VM の中では
+  同じ project の cargo を 1 本ずつ、メモリの上限と実行時間の上限の中で走らせる。
+  `[vm-cargo] 別の cargo の完了を待っています` と出たら、止めずに待つ。前段で肥大した `target/` を
+  GC する（`just target-gc`。`TARGET_GC=never` で無効化）。`cargo fmt` / `cargo tree` など
+  ビルドを伴わないものは素でよい
 
 ## 公開リポジトリとしての規律
 

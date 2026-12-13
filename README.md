@@ -149,12 +149,13 @@ dsql_schema_migrate::applier::apply_migrations(
 
 ## 開発
 
-`cargo fmt` / `cargo clippy --all-targets -- -D warnings` / `cargo test` を通す。unit test は
+`just fmt` / `just lint` (clippy `-D warnings`) / `just test` を通す。unit test は
 ローカル PostgreSQL なしで動く。`diff` の結合テスト（`tests/`）と applier の DB テスト
 （チェックポイント再開・OCC 再試行）はローカル PG（`diff` は PATH の psqldef も）が要るため、
 `DSQL_SCHEMA_TEST_PG_HOST`（例: `127.0.0.1`。ユーザーは `DSQL_SCHEMA_TEST_PG_USER`、
 既定 `postgres`）を設定したときだけ走り、未設定なら skip する。CI では PostgreSQL service を立てて
-必ず走らせている。
+必ず走らせている。ビルドを伴う cargo は just のレシピ（または `scripts/vm-cargo.sh`）経由で回す
+（forge VM では 1 本ずつ・メモリと実行時間の上限つきで走る。CI と host ではそのまま cargo を呼ぶ）。
 
 開発 VM（Ubuntu）でローカルに走らせる手順（結合テストと `diff` の実機確認用）:
 
@@ -169,7 +170,7 @@ curl -sSL -o /tmp/psqldef.tar.gz \
   https://github.com/sqldef/sqldef/releases/download/v3.11.26/psqldef_linux_amd64.tar.gz
 tar xzf /tmp/psqldef.tar.gz -C /tmp psqldef && install -m 755 /tmp/psqldef ~/.local/bin/psqldef
 
-DSQL_SCHEMA_TEST_PG_HOST=127.0.0.1 cargo test
+DSQL_SCHEMA_TEST_PG_HOST=127.0.0.1 just test
 ```
 
 配布 binary（`release.yml` の musl 静的ビルド）をローカルで再現する手順。aws-lc-sys の C ビルドが
@@ -179,7 +180,7 @@ target しかリンクできない（arm64 VM なら `aarch64-unknown-linux-musl
 ```sh
 sudo apt-get install -y musl-tools cmake
 rustup target add aarch64-unknown-linux-musl     # x86_64 の VM なら x86_64-unknown-linux-musl
-cargo build --release --locked --target aarch64-unknown-linux-musl
+scripts/vm-cargo.sh build --release --locked --target aarch64-unknown-linux-musl
 target/aarch64-unknown-linux-musl/release/dsql-schema-migrate --version
 ```
 

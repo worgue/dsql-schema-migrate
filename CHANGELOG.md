@@ -8,6 +8,11 @@ Cargo.toml の version を上げること（semver。1.0 未満は minor が bre
 
 ## [Unreleased]
 
+- chore: 開発用のビルドの回し方を変更。just のレシピ (`build` / `test` / `lint` / `target-gc`) は
+  cargo を `scripts/vm-cargo.sh` 経由で呼び、forge VM の中では 1 本ずつ・メモリと実行時間の上限つきで
+  走らせる (CI と host ではそのまま cargo を呼ぶ)。`scripts/ship.sh` を共通の参照実装の写しに
+  置き換え、repo 固有の値を `scripts/ship.conf` に移した (`just ship-prod` の挙動は同じ)。
+  crate と CLI の挙動に変更はない
 - chore: リリースの流れを変更。main の ff と tag の push を、op が host で実行する
   `just ship-prod` (`scripts/ship.sh`) にまとめた (deploy の代わりにリリースする prod 昇格)。
   今後の tag は main の先端と同じ commit に付く。crate と CLI の挙動に変更はない

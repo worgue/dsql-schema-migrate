@@ -45,7 +45,7 @@ musl target は `musl-tools`（musl-gcc）だけで通る（依存の aws-lc-sys
    `## [X.Y.Z](https://github.com/worgue/dsql-schema-migrate/releases/tag/X.Y.Z) - YYYY-MM-DD`
    の節に移し、空の `## [Unreleased]` を残す。`release.yml` はこの節見出しで本文を切り出すので、
    見出しの形を崩さない (節が無いと release job が失敗する)
-3. **検査を通す**: `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test`
+3. **検査を通す**: `cargo fmt --check` / `just lint` / `just test`
 4. **コミットする**: `:bookmark: X.Y.Z リリース (<要約>)`
 5. **dev を push する**: `git push origin dev`。CI (`ci.yml`) が green になるのを待つ
 6. **op に `just ship-prod` を依頼する** (host の main worktree で実行)。リリースするときだけ
