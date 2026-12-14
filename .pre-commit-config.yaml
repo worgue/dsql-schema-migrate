@@ -1,0 +1,35 @@
+# commit 時に走る軽量な検査 (空白・改行の整形と cargo fmt --check)。
+# - 重い検査 (clippy / test) は hook に入れず CI で回す。pre-push の段階の hook は置かない
+# - 下の hook を pre-push の段階で動かさないための指定が 2 つ要る:
+#   default_stages = 段階を宣言していない hook (local の hook) 用
+#   各 hook の stages = 配布元が段階を宣言している hook (pre-commit-hooks) 用
+#   (配布元の宣言は default_stages より優先される)
+
+default_install_hook_types: [pre-commit]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        stages: [pre-commit]
+      - id: end-of-file-fixer
+        stages: [pre-commit]
+      - id: check-yaml
+        stages: [pre-commit]
+      - id: check-added-large-files
+        stages: [pre-commit]
+
+  - repo: local
+    hooks:
+      # rustfmt は既定の設定。ビルドを伴わないので素の cargo で呼ぶ
+      - id: cargo-fmt
+        name: cargo fmt --check
+        entry: >-
+          bash -c 'command -v cargo >/dev/null ||
+          { echo "SKIP - cargo が無いため cargo fmt --check は走っていません。開発環境で cargo fmt --all を回してください"; exit 0; };
+          cargo fmt --all -- --check'
+        language: system
+        types: [rust]
+        pass_filenames: false

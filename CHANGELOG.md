@@ -51,6 +51,9 @@ Cargo.toml の version を上げること（semver。1.0 未満は minor が bre
   変わらない
 - chore: この repo の開発用の指示書を、agent 共通の正本 `AGENTS_COMMON.md` と、それを import する
   `CLAUDE.md` / `CODEX.md` に分けた。crate と CLI の挙動に変更はない
+- chore: commit 時の軽量な検査 (空白・改行の整形と `cargo fmt --check`) を pre-commit で導入
+  (`.pre-commit-config.yaml`)。clippy と test は今までどおり CI で回す。crate と CLI の挙動に
+  変更はない
 
 ## [0.4.1](https://github.com/worgue/dsql-schema-migrate/releases/tag/0.4.1) - 2026-11-05
 

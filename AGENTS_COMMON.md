@@ -29,6 +29,9 @@ Aurora DSQL 向けスキーマ管理 crate。この repo 専用の開発環境�
   prod 昇格。LLM は main と tag を push しない）。手順は `docs/releasing.md`
 - 編集後は必ず `just fmt` / `just lint` / `just test` を通すこと（unit test はローカル
   PostgreSQL なしで動く）。CI と同じく fmt・clippy (`-D warnings`)・test を回す
+- commit 時に pre-commit の hook（空白・改行の整形と `cargo fmt --check`。`.pre-commit-config.yaml`）が
+  走る。重い検査（clippy / test）は hook に入れず CI で回す。`pre-commit not found` で commit が
+  止まる環境では `uv tool install pre-commit`、hook が未登録の clone では `pre-commit install`
 - **ビルドを伴う cargo (`build` / `test` / `clippy` / `check` / `run`) は just のレシピ経由で回し、
   素の `cargo` を撃たない**。レシピは cargo を `scripts/vm-cargo.sh` 経由で呼び、VM の中では
   同じ project の cargo を 1 本ずつ、メモリの上限と実行時間の上限の中で走らせる。
