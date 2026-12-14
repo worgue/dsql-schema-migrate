@@ -5,6 +5,20 @@
 //! （新テーブル作成 → データコピー → リネームのテーブル再作成パターン等）へ切り替えてもらう。
 //! 判定は保守的で、疑わしい文は誤検知側に倒す（誤検知なら手書きで通せる）。
 //!
+//! 「DSQL がその文を受け付けるか」と「どの書き換えが要るか」の判定は、AWS 公式の
+//! [dsql-lint](https://github.com/awslabs/aurora-dsql-tools/tree/main/dsql-lint) に任せる
+//! （[`lint_gate`]）。この crate が持つのは次だけ:
+//!
+//! - 機械変換する文の種別の allowlist（[`StatementKind`]。dsql-lint が通す文でも、種別が
+//!   allowlist の外なら止める）
+//! - 書き換えそのもの。dsql-lint の `fix_sql` は使わない。`fix_sql` は文を AST から書き出し直すので
+//!   psqldef の表記が変わり、`DESC` を黙って外すなど意味の変わる書き換えも行うため。dsql-lint が
+//!   求めた書き換えのうち、意味を変えないもの（index の `ASYNC` 化・`USING btree` の除去・外部キーの
+//!   `NOT VALID`）だけを文字列の置換で行い、それ以外の指摘は Err にする
+//! - dsql-lint が見ないもの（psqldef の export に出ない形の外部キー、baseline の catalog が要る
+//!   DROP CONSTRAINT、dsql-lint が見逃す制約付き ADD COLUMN）
+//! - 変換後の文を dsql-lint にもう一度通し、指摘が残らないことの確認
+//!
 //! 外部キーの `ALTER TABLE ... ADD CONSTRAINT <name> FOREIGN KEY ...` は 2 文に変換する:
 //! `... NOT VALID`（この時点から新しい行が検査される）と
 //! `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT <name>`（既存の行を検証するジョブ。
@@ -16,6 +30,7 @@
 //! baseline DB の catalog で種別を確認する [`dsqlize_with_baseline`] だけが通す。
 
 use anyhow::{Context, bail};
+use dsql_lint::{Diagnostic, FixResult, LintRule, lint_sql};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 
 use crate::applier::split_statements;
@@ -196,10 +211,88 @@ fn alter_table_action(stmt: &str) -> Option<AlterTable<'_>> {
 /// を行うことの宣言。false のとき DROP CONSTRAINT は Err にする（検証なしで通さない）。
 fn transform(stmt: &str, with_baseline: bool) -> anyhow::Result<Vec<String>> {
     let stmt = stmt.trim();
-    if StatementKind::of(stmt) == StatementKind::AlterTableAddForeignKey {
-        return add_foreign_key(stmt);
+    let out = if StatementKind::of(stmt) == StatementKind::AlterTableAddForeignKey {
+        add_foreign_key(stmt)?
+    } else {
+        vec![transform_one(stmt, with_baseline)?]
+    };
+    for converted in &out {
+        ensure_lint_clean(stmt, converted)?;
     }
-    transform_one(stmt, with_baseline).map(|s| vec![s])
+    Ok(out)
+}
+
+/// dsql-lint が 1 文に求めた書き換え（この crate が文字列の置換で行うもの）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Rewrites {
+    /// `CREATE INDEX` を `CREATE INDEX ASYNC` にする
+    index_async: bool,
+    /// `CREATE INDEX` の `USING btree` を外す
+    strip_index_using: bool,
+    /// 外部キーの `ADD CONSTRAINT` に `NOT VALID` を付ける
+    foreign_key_not_valid: bool,
+}
+
+/// 1 文を dsql-lint にかけ、求められた書き換えを返す。DSQL が受け付けない文は Err。
+///
+/// 通す指摘は、意味を変えない書き換えの 3 つだけ。dsql-lint が「直せる」とする指摘でも、
+/// 意味が変わるもの（SERIAL → IDENTITY、`DESC` の除去、`USING gin` の除去、COLLATE の除去 等）は
+/// Err にして手書きへ誘導する。dsql-lint が解釈できない文も Err（誤検知側に倒す）。
+///
+/// dsql-lint の判定が DSQL の実機と合うことは 2026-12-14 に使い捨てのクラスターで実測した
+/// （同期の CREATE INDEX・`USING btree` / `USING gin`・index の `DESC`・配列型・SERIAL・COLLATE・
+/// NOT NULL / DEFAULT / REFERENCES 付きの ADD COLUMN・`NOT VALID` なしの外部キー・`ASYNC` なしの
+/// VALIDATE CONSTRAINT を DSQL は拒否し、`NULLS LAST` の index は通る。dsql-lint 0.2.22 も同じ判定）。
+fn lint_gate(stmt: &str) -> anyhow::Result<Rewrites> {
+    let mut rewrites = Rewrites::default();
+    for diagnostic in lint_sql(stmt) {
+        match (diagnostic.rule, &diagnostic.fix_result) {
+            (LintRule::IndexAsync, _) => rewrites.index_async = true,
+            // Fixed は btree（外しても意味が変わらない）。gin 等は FixedWithWarning で来る
+            (LintRule::IndexUsing, FixResult::Fixed(_)) => rewrites.strip_index_using = true,
+            (LintRule::ForeignKeyNotValid, _) => rewrites.foreign_key_not_valid = true,
+            _ => return Err(lint_error(stmt, &diagnostic)),
+        }
+    }
+    Ok(rewrites)
+}
+
+/// dsql-lint の指摘を、手書きへ誘導するエラーにする（指摘の本文は dsql-lint の英文のまま載せる）。
+fn lint_error(stmt: &str, diagnostic: &Diagnostic) -> anyhow::Error {
+    let hint = match diagnostic.rule {
+        LintRule::ParseError => {
+            "dsql-lint が解釈できない文は機械変換しません。migration を手書きしてください"
+        }
+        LintRule::AddColumnConstraint => {
+            "テーブル再作成パターン (新テーブル作成 → データコピー → リネーム) で手書きしてください"
+        }
+        LintRule::SerialType | LintRule::SerialSequenceIdiom => {
+            "schema.sql を修正してください (連番は UUID 等で代替。IDENTITY 列は psqldef との              round-trip が未検証です)"
+        }
+        _ => "schema.sql を修正するか、migration を手書きしてください",
+    };
+    anyhow::anyhow!(
+        "DSQL が受け付けない文です (dsql-lint の判定): {}\n  → {}\n{hint}:\n{stmt}",
+        diagnostic.message,
+        diagnostic.suggestion
+    )
+}
+
+/// 変換後の文に dsql-lint の指摘が残っていないことを確認する。
+///
+/// 書き換えは文字列の置換なので、dsql-lint が求めた形と置換の対象がずれると（`USING BTREE` の
+/// ような psqldef の表記でない入力）、DSQL が拒否する文がそのまま出る。それを適用の前に止める。
+fn ensure_lint_clean(original: &str, converted: &str) -> anyhow::Result<()> {
+    if let Some(diagnostic) = lint_sql(converted).first() {
+        bail!(
+            "機械変換した文が DSQL で通りません (dsql-lint の判定): {}\n  → {}\n\
+             psqldef の表記でない書き方の可能性があります。migration を手書きしてください:\n\
+             {original}\n変換後:\n{converted}",
+            diagnostic.message,
+            diagnostic.suggestion
+        );
+    }
+    Ok(())
 }
 
 /// 1 文が 1 文になる種別の変換（外部キーの ADD CONSTRAINT 以外）。
@@ -207,11 +300,26 @@ fn transform_one(stmt: &str, with_baseline: bool) -> anyhow::Result<String> {
     match StatementKind::of(stmt) {
         StatementKind::CreateTable => {
             ensure_dsql_table(stmt)?;
+            lint_gate(stmt)?;
             Ok(strip_using_btree(stmt))
         }
-        StatementKind::CreateIndex => Ok(to_async_index(&strip_using_btree(stmt))),
-        StatementKind::Drop => Ok(stmt.to_owned()),
+        StatementKind::CreateIndex => {
+            let rewrites = lint_gate(stmt)?;
+            let mut out = stmt.to_owned();
+            if rewrites.strip_index_using {
+                out = strip_using_btree(&out);
+            }
+            if rewrites.index_async {
+                out = to_async_index(&out);
+            }
+            Ok(out)
+        }
+        StatementKind::Drop => {
+            lint_gate(stmt)?;
+            Ok(stmt.to_owned())
+        }
         StatementKind::AlterTableAddColumn => {
+            lint_gate(stmt)?;
             ensure_plain_add_column(stmt)?;
             Ok(stmt.to_owned())
         }
@@ -225,6 +333,7 @@ fn transform_one(stmt: &str, with_baseline: bool) -> anyhow::Result<String> {
             }
             // 形だけ検証する（方言変換は不要）。種別の allowlist は verify_drop_constraints
             parse_drop_constraint(stmt)?;
+            lint_gate(stmt)?;
             Ok(stmt.to_owned())
         }
         StatementKind::AlterTableAddForeignKey => unreachable!("transform が先に処理する"),
@@ -283,6 +392,14 @@ fn add_foreign_key(stmt: &str) -> anyhow::Result<Vec<String>> {
         );
     }
     ensure_exportable_foreign_key(stmt)?;
+    // 2 文にするのは、dsql-lint が NOT VALID を求めたとき。求めないのは dsql-lint がこの形の
+    // 外部キーを見ていないか、DSQL の仕様が変わったかで、どちらも 2 文の前提が崩れているので止める
+    if !lint_gate(stmt)?.foreign_key_not_valid {
+        bail!(
+            "dsql-lint がこの外部キーに NOT VALID を求めませんでした (機械変換は NOT VALID と検証の \
+             2 文にする前提です)。migration を手書きしてください:\n{stmt}"
+        );
+    }
     Ok(vec![
         format!("{stmt} NOT VALID"),
         format!("ALTER TABLE ASYNC {table} VALIDATE CONSTRAINT {name}"),
@@ -336,24 +453,21 @@ fn ensure_exportable_foreign_key(stmt: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `CREATE [UNIQUE] INDEX` を DSQL の非同期形にする（DSQL のインデックス作成は ASYNC のみ）。
+/// `CREATE [UNIQUE] INDEX` を DSQL の非同期形にする（DSQL のインデックス作成は ASYNC のみ。
+/// 要るかどうかは dsql-lint が決める。既に ASYNC の文には呼ばれない）。
 /// UNIQUE 側が先に一致した場合、2 つ目の replacen は対象が残らず no-op になる。
 fn to_async_index(stmt: &str) -> String {
     stmt.replacen("CREATE UNIQUE INDEX ", "CREATE UNIQUE INDEX ASYNC ", 1)
         .replacen("CREATE INDEX ", "CREATE INDEX ASYNC ", 1)
 }
 
-/// ADD COLUMN が DSQL の許す形（nullable・制約なし）であることを確認する。
-/// それ以外はテーブル再作成パターンでの手書きへ誘導する。
+/// ADD COLUMN が、dsql-lint の見逃す制約（UNIQUE / PRIMARY KEY / CHECK）を持たないことを確認する。
+/// NOT NULL / DEFAULT / REFERENCES は dsql-lint が止める（[`lint_gate`]）。
+///
+/// DSQL はこの 3 つも `ALTER TABLE ADD COLUMN with constraint not supported` で拒否するが
+/// （2026-12-14 に実測）、dsql-lint 0.2.22 は指摘しない。テーブル再作成パターンでの手書きへ誘導する。
 fn ensure_plain_add_column(stmt: &str) -> anyhow::Result<()> {
-    for forbidden in [
-        "NOT NULL",
-        "DEFAULT",
-        "REFERENCES",
-        "UNIQUE",
-        "PRIMARY KEY",
-        "CHECK",
-    ] {
+    for forbidden in ["UNIQUE", "PRIMARY KEY", "CHECK"] {
         if stmt.contains(forbidden) {
             bail!(
                 "DSQL は制約付き ADD COLUMN ({forbidden}) を適用できません。\
@@ -548,10 +662,14 @@ async fn lookup_contype(
         .context("pg_constraint.contype の読み取りに失敗")
 }
 
-/// CREATE TABLE が DSQL 非対応の要素を含まないことを確認する。
+/// CREATE TABLE が、dsql-lint の見ない「この crate では扱えない要素」を含まないことを確認する
+/// （SERIAL・配列型など DSQL 非対応の要素は dsql-lint が止める。[`lint_gate`]）。
 /// キーワードの大文字小文字は入力（手書き schema.sql の書式が psqldef を素通りする）に
-/// 依存するため、小文字化してから判定する。nextval() は serial をシーケンス既定値に
-/// 展開した形（DSQL はシーケンス自体が使えない）。
+/// 依存するため、小文字化してから判定する。
+///
+/// nextval() は serial をシーケンス既定値に展開した形。DSQL はシーケンスに対応しており
+/// （2026-02-13。既定値の nextval() が通ることは 2026-12-14 に実測）、dsql-lint も止めないが、
+/// この crate は CREATE SEQUENCE を機械変換しない（参照先のシーケンスが migration に出ない）ので止める。
 ///
 /// 外部キー（`REFERENCES` / `FOREIGN KEY`）は通す（DSQL は 2026-08-26 に対応。CREATE TABLE の中の
 /// 外部キーが通ることは 2026-12-13 に実測）。ただし export に出ない形は止める
@@ -561,14 +679,11 @@ fn ensure_dsql_table(stmt: &str) -> anyhow::Result<()> {
     if lower.contains("references") {
         ensure_exportable_foreign_key(stmt)?;
     }
-    for forbidden in [" serial", " bigserial", " smallserial", "nextval("] {
-        if lower.contains(forbidden) {
-            bail!(
-                "DSQL は {} を使えません (連番は UUID 等で代替)。\
-                 schema.sql を修正してください:\n{stmt}",
-                forbidden.trim()
-            );
-        }
+    if lower.contains("nextval(") {
+        bail!(
+            "nextval() を既定値にした列は機械変換できません (シーケンスの作成を migration に\
+             出せないため。連番は UUID 等で代替)。schema.sql を修正してください:\n{stmt}"
+        );
     }
     Ok(())
 }
@@ -802,6 +917,87 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.to_string().contains("テーブル再作成"));
+        // dsql-lint が見逃す制約 (UNIQUE / PRIMARY KEY / CHECK) は自前の検査で止める
+        for stmt in [
+            "ALTER TABLE \"public\".\"a\" ADD COLUMN \"n\" integer UNIQUE",
+            "ALTER TABLE \"public\".\"a\" ADD COLUMN \"n\" integer PRIMARY KEY",
+            "ALTER TABLE \"public\".\"a\" ADD COLUMN \"n\" integer CHECK (n > 0)",
+            "ALTER TABLE \"public\".\"a\" ADD COLUMN \"p\" uuid REFERENCES \"public\".\"p\" (\"id\")",
+            "ALTER TABLE \"public\".\"a\" ADD COLUMN \"n\" text COLLATE \"C\"",
+        ] {
+            let err = dsqlize(&stmts(&[stmt])).unwrap_err().to_string();
+            assert!(err.contains(stmt), "文が含まれない: {err}");
+        }
+    }
+
+    #[test]
+    fn dsqlize_は_dsql_lint_の指摘で止まる() {
+        for (stmt, want) in [
+            // 意味の変わる書き換え (dsql-lint は直せるとするが、機械変換しない)
+            ("CREATE INDEX i ON public.a USING btree (c DESC)", "DESC"),
+            ("CREATE INDEX i ON public.a USING gin (c)", "GIN"),
+            (
+                "CREATE INDEX CONCURRENTLY i ON public.a (c)",
+                "CONCURRENTLY",
+            ),
+            ("CREATE TABLE a (id uuid, tags text[])", "array"),
+            ("CREATE TABLE a (id bigserial PRIMARY KEY)", "BIGSERIAL"),
+            ("CREATE TABLE a (id uuid, x text COLLATE \"C\")", "COLLATE"),
+            // dsql-lint が解釈できない文
+            ("CREATE TABLE a (id uuid,, x text)", "解釈できない"),
+        ] {
+            let err = dsqlize(&stmts(&[stmt])).unwrap_err().to_string();
+            assert!(err.contains(want), "{want} の説明がない: {err}");
+            assert!(err.contains(stmt), "文が含まれない: {err}");
+        }
+        // NULLS LAST の index と、DSQL が対応する型 (jsonb 等) の表は通す
+        let out = dsqlize(&stmts(&[
+            "CREATE INDEX i ON public.a USING btree (c NULLS LAST)",
+            "CREATE TABLE a (id uuid, j jsonb, n numeric(10,2), t timestamptz DEFAULT now(), CHECK (n > 0))",
+        ]))
+        .unwrap();
+        assert_eq!(out[0], "CREATE INDEX ASYNC i ON public.a (c NULLS LAST)");
+    }
+
+    #[test]
+    fn dsqlize_は_async_済みの_index_をそのまま通し_置換できない表記で止まる() {
+        // dsql-lint が ASYNC を求めない文には ASYNC を足さない
+        let done = "CREATE INDEX ASYNC i ON public.a (c)";
+        assert_eq!(dsqlize(&stmts(&[done])).unwrap(), vec![done.to_string()]);
+        // psqldef の表記でない USING BTREE は置換の対象にならず、変換後の確認で止まる
+        let err = dsqlize(&stmts(&["CREATE INDEX i ON public.a USING BTREE (c)"]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("機械変換した文が DSQL で通りません"), "{err}");
+    }
+
+    #[test]
+    fn lint_gate_は書き換えの要否を返す() {
+        assert_eq!(
+            lint_gate("CREATE UNIQUE INDEX u ON public.a USING btree (c) WHERE (c IS NOT NULL)")
+                .unwrap(),
+            Rewrites {
+                index_async: true,
+                strip_index_using: true,
+                foreign_key_not_valid: false,
+            }
+        );
+        assert_eq!(
+            lint_gate(ADD_FK).unwrap(),
+            Rewrites {
+                foreign_key_not_valid: true,
+                ..Rewrites::default()
+            }
+        );
+        for clean in [
+            "DROP TABLE \"public\".\"b\"",
+            "DROP INDEX \"public\".\"i\"",
+            "ALTER TABLE \"public\".\"a\" DROP CONSTRAINT \"c\"",
+            "ALTER TABLE \"public\".\"a\" ADD COLUMN \"note\" text",
+            "ALTER TABLE ASYNC \"public\".\"c\" VALIDATE CONSTRAINT \"f\"",
+        ] {
+            assert_eq!(lint_gate(clean).unwrap(), Rewrites::default(), "{clean}");
+        }
     }
 
     #[test]

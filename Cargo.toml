@@ -19,6 +19,10 @@ aws-types = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
+# DSQL が文を受け付けるかの判定に使う (src/dsqlize.rs)。LintRule の variant は upstream が
+# 「外部からの match に対して安定ではない」としているので、版を固定して Dependabot の PR ごとに
+# CI で確かめる。serde feature (CLI の JSON 出力用) は要らない
+dsql-lint = { version = "=0.2.22", default-features = false }
 sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time"] }
 urlencoding = "2"

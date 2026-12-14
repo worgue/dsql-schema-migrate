@@ -17,6 +17,11 @@ Aurora DSQL は「PostgreSQL 互換」だが、`CREATE INDEX ASYNC`・1 トラ�
   （制約付き ADD COLUMN、CHECK / UNIQUE の ADD CONSTRAINT 等）は fail-loud で止まるので
   手書きに切り替える。外部キーの `ADD CONSTRAINT` は `NOT VALID` + `ALTER TABLE ASYNC ...
   VALIDATE CONSTRAINT` の 2 文に変換する（[外部キー](#外部キー)）。
+  「DSQL がその文を受け付けるか」の判定は AWS 公式の
+  [dsql-lint](https://github.com/awslabs/aurora-dsql-tools/tree/main/dsql-lint) に任せている
+  （SERIAL・配列型・COLLATE・index の `DESC` / `USING gin` 等はここで止まる）。dsql-lint の
+  `--fix` 相当の書き換えは使わず、意味を変えない 3 つ（index の `ASYNC` 化・`USING btree` の除去・
+  外部キーの `NOT VALID`）だけを psqldef の表記のまま行う
   `DROP CONSTRAINT` は baseline の catalog で制約の種別を確認し、DSQL で drop できると
   実測済みの CHECK / UNIQUE / FOREIGN KEY 制約だけ通す（PRIMARY KEY は DSQL が拒否するため止める）
 - **適用**: applier が `migrations/*.sql` を 1 文ずつ autocommit で実行する

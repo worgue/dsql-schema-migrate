@@ -8,6 +8,24 @@ Cargo.toml の version を上げること（semver。1.0 未満は minor が bre
 
 ## [Unreleased]
 
+- feature: `diff` の「DSQL がその文を受け付けるか」の判定を、AWS 公式の
+  [dsql-lint](https://github.com/awslabs/aurora-dsql-tools/tree/main/dsql-lint) (0.2.22 に固定) に移した。
+  dsql-lint の判定が DSQL の実機と合うことは 2026-12-14 に使い捨てのクラスターで実測した
+  - **これまで通っていた形の変換結果は変わらない** (index の `ASYNC` 化・`USING btree` の除去・外部キーの
+    `NOT VALID` + 検証の 2 文。psqldef の表記のまま文字列で置換する)。dsql-lint の `--fix` 相当の
+    書き換えは使わない (文を書き出し直すので表記が変わり、`DESC` を黙って外すなど意味の変わる書き換えも
+    行うため)
+  - 新しく `diff` で止まる形 (どれも DSQL が拒否する。これまでは migration に出て `apply` で失敗していた):
+    index の `DESC` / `ASC`・`USING gin` などの btree 以外・`CONCURRENTLY`、CREATE TABLE の配列型・
+    COLLATE・一時表・パーティションなど dsql-lint が指摘するもの、ADD COLUMN の COLLATE。
+    dsql-lint が解釈できない文も止まる (誤検知なら migration を手書きする)
+  - `CREATE INDEX ASYNC` と書かれた文に `ASYNC` を重ねて付けなくなった
+  - SERIAL と、NOT NULL / DEFAULT / REFERENCES 付きの ADD COLUMN は、自前の検査から dsql-lint の判定に
+    替わった (止まることは同じ。エラーの文面は dsql-lint の英文 + 誘導になる)。dsql-lint が見逃す
+    UNIQUE / PRIMARY KEY / CHECK 付きの ADD COLUMN (DSQL は拒否する。同日に実測) と、nextval() の
+    既定値は自前の検査で止め続ける
+  - lib: 公開 API の型は変わらない。依存に `dsql-lint` が増える
+
 - feature: 外部キーと partial index に対応 (消費側プロジェクトからの依頼。DSQL は 2026-08-26 に外部キー、
   2026-09-17 に partial index に対応した)。DSQL の挙動は 2026-12-13 に使い捨てのクラスターで実測し、
   CLI で apply → status → `export --dsql --check` → 変更・削除 → rename-table を通しで確かめた
