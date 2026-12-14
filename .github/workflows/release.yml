@@ -82,7 +82,7 @@ jobs:
       contents: write # Release の作成と asset の upload
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
