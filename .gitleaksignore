@@ -21,3 +21,6 @@ d367967b6f76be2b5b91bc52e5389735c800d408:CLAUDE.md:org-vocab:30
 f38d97df048644b736f8ed68be634ad899c1ed89:src/rename.rs:org-vocab:13
 21521e8b5e04f10c67a8079ec03930d879f33d61:src/dsqlize.rs:org-vocab:297
 d367967b6f76be2b5b91bc52e5389735c800d408:LICENSE:org-vocab:3
+43a847ce9860405e518e5ab5d3827f03e0dde309:CHANGELOG.md:org-vocab:11
+3c9ab5933533d00a27ff43c2738cdce6abe1a016:scripts/ship.conf:org-vocab:1
+3c9ab5933533d00a27ff43c2738cdce6abe1a016:scripts/vm-cargo.sh:org-vocab:3

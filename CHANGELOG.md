@@ -8,7 +8,7 @@ Cargo.toml の version を上げること（semver。1.0 未満は minor が bre
 
 ## [Unreleased]
 
-- feature: 外部キーと partial index に対応 (tsumugi からの依頼。DSQL は 2026-08-26 に外部キー、
+- feature: 外部キーと partial index に対応 (消費側プロジェクトからの依頼。DSQL は 2026-08-26 に外部キー、
   2026-09-17 に partial index に対応した)。DSQL の挙動は 2026-12-13 に使い捨てのクラスターで実測し、
   CLI で apply → status → `export --dsql --check` → 変更・削除 → rename-table を通しで確かめた
   (psqldef は v3.11.26)
@@ -47,6 +47,8 @@ Cargo.toml の version を上げること（semver。1.0 未満は minor が bre
   (2026-11-25)。コードの内容は同じだが commit hash が変わったので、git 依存を `rev` で pin
   している消費側は、書き換え後の hash か `tag` に付け替える必要がある。Releases の binary は
   変えていない
+- chore: CI に gitleaks による secret 混入の検査を追加 (全履歴を毎回見る)。消費側の API・CLI は
+  変わらない
 
 ## [0.4.1](https://github.com/worgue/dsql-schema-migrate/releases/tag/0.4.1) - 2026-11-05
 

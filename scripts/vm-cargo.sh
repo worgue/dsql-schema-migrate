@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # cargo を、VM の中では 1 本ずつ、メモリの上限と実行時間の上限の中で実行する
-# (worgue 標準 rust-vm-build.md「cargo は just 経由」)。
+# (cargo は just のレシピ経由で呼ぶ)。
 #
 # - 同じ project の cargo は 1 本ずつ走る。別の cargo が走っていたら、終わるまで待つ
 # - メモリの上限と実行時間の上限は、その実行 (scope) に付く。時間切れで rustc ごと止まる
