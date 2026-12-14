@@ -104,7 +104,7 @@ jobs:
         with:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/dev' }}
-      - uses: extractions/setup-just@v2
+      - uses: extractions/setup-just@v4
       - name: psqldef を導入
         run: |
           curl -sSL -o /tmp/psqldef.tar.gz \
