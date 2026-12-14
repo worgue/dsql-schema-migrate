@@ -27,10 +27,21 @@ jobs:
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
           "$RUNNER_TEMP/gitleaks" git --no-banner --redact .
+      # runner に最初から入っている使わないツールを消して、ビルド中のディスク不足を避ける
+      - name: free disk space
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # cache は integration job・dependabot-auto-merge.yml と共有する (shared-key を揃える)。
+      # 保存するのはこの job の dev への push の run だけ (同じ key の保存を取り合わない)
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
       - name: フォーマット検査
         run: cargo fmt --check
       - name: リント (warning もエラー扱い)
@@ -43,6 +54,7 @@ jobs:
   # psqldef や PG が無ければ CLI の起動が失敗してテストが落ちる = 黙って skip にならない)
   integration:
     runs-on: ubuntu-latest
+    # PG の service は dependabot-auto-merge.yml の test job と揃える (片方を変えたら両方を直す)
     services:
       postgres:
         image: postgres:16
@@ -58,7 +70,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # 復元だけ (保存は check job)
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
+      # psqldef の版と導入の手順は dependabot-auto-merge.yml の test job と揃える
       - name: psqldef を導入
         run: |
           curl -sSL -o /tmp/psqldef.tar.gz \

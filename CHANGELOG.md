@@ -54,6 +54,11 @@ Cargo.toml の version を上げること（semver。1.0 未満は minor が bre
 - chore: commit 時の軽量な検査 (空白・改行の整形と `cargo fmt --check`) を pre-commit で導入
   (`.pre-commit-config.yaml`)。clippy と test は今までどおり CI で回す。crate と CLI の挙動に
   変更はない
+- ci: Dependabot (cargo / github-actions。週次) と、その PR を検証して自動 merge する workflow を追加
+  (`.github/dependabot.yml` / `.github/workflows/dependabot-auto-merge.yml`)。patch と 1.0 以上の
+  minor は `just test` (結合テストを含む) と `just lint` が通れば自動で merge し、major・0.x の
+  minor・0.0.x の変更は人が見て merge する。あわせて CI の Rust の cache を workflow の間で共有する
+  ようにした。crate の API・CLI・出力に変更はない (自動 merge で `Cargo.lock` が進む)
 
 ## [0.4.1](https://github.com/worgue/dsql-schema-migrate/releases/tag/0.4.1) - 2026-11-05
 

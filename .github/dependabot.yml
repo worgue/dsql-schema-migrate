@@ -1,0 +1,28 @@
+# 依存の更新 PR を週次で作る。target-branch は書かない (default branch = dev に追従させる。
+# security update は target-branch を無視して default branch に出るので、宛先を 1 本に揃える)。
+# PR の検証と自動 merge は .github/workflows/dependabot-auto-merge.yml。
+# ライブラリなので、Cargo.lock を全量で更新する定期の workflow は置かない。
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # 人手に回る PR が溜まって一斉に merge されるのを抑える (既定は 5)
+    open-pull-requests-limit: 3
+    # patch と minor を別の PR に束ねる。0.x の minor は破壊的変更になりうるので人手に回る。
+    # 同じ group に混ぜると、patch まで巻き込まれて止まる
+    groups:
+      rust-patch:
+        update-types: [patch]
+      rust-minor:
+        update-types: [minor]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    # major は group に入らず 1 本ずつ PR になり、人手に回る
+    groups:
+      actions:
+        update-types: [minor, patch]
