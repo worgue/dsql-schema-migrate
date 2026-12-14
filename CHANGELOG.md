@@ -49,6 +49,8 @@ Cargo.toml の version を上げること（semver。1.0 未満は minor が bre
   変えていない
 - chore: CI に gitleaks による secret 混入の検査を追加 (全履歴を毎回見る)。消費側の API・CLI は
   変わらない
+- chore: この repo の開発用の指示書を、agent 共通の正本 `AGENTS_COMMON.md` と、それを import する
+  `CLAUDE.md` / `CODEX.md` に分けた。crate と CLI の挙動に変更はない
 
 ## [0.4.1](https://github.com/worgue/dsql-schema-migrate/releases/tag/0.4.1) - 2026-11-05
 
