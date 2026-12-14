@@ -33,3 +33,5 @@ repos:
         language: system
         types: [rust]
         pass_filenames: false
+        # 成功した hook の出力は既定では表示されない。上の SKIP の通知を見せるために要る
+        verbose: true
