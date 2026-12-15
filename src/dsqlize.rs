@@ -19,11 +19,14 @@
 //!   DROP CONSTRAINT、dsql-lint が見逃す制約付き ADD COLUMN）
 //! - 変換後の文を dsql-lint にもう一度通し、指摘が残らないことの確認
 //!
-//! 外部キーの `ALTER TABLE ... ADD CONSTRAINT <name> FOREIGN KEY ...` は 2 文に変換する:
+//! 外部キーと CHECK の `ALTER TABLE ... ADD CONSTRAINT <name> ...` は 2 文に変換する:
 //! `... NOT VALID`（この時点から新しい行が検査される）と
 //! `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT <name>`（既存の行を検証するジョブ。
 //! applier が完了まで待つ）。DSQL は `NOT VALID` なしの ADD CONSTRAINT と、`ASYNC` なしの
-//! VALIDATE CONSTRAINT を拒否する（2026-12-13 に実測）。
+//! VALIDATE CONSTRAINT を拒否する（外部キーは 2026-12-13、CHECK は 2026-12-15 に実測）。
+//!
+//! 列の `DROP COLUMN` と `ALTER COLUMN ... SET DEFAULT` / `DROP DEFAULT` / `DROP NOT NULL` は
+//! そのまま通す（DSQL で通ることを 2026-12-15 に実測。`SET NOT NULL` は DSQL が拒否する）。
 //!
 //! `ALTER TABLE ... DROP CONSTRAINT` は文の形だけでは DSQL で通るか決まらない
 //! （制約の種別による）ため、DB を触らない [`dsqlize`] では変換せず Err にし、
@@ -75,7 +78,7 @@ pub fn parse_dry_run(output: &str) -> DryRun {
 /// baseline の catalog で確認しないと DSQL で通るか決まらないため、ここでは Err にする。
 /// 通したい場合は [`dsqlize_with_baseline`] を使う（CLI の `diff` はそうしている）。
 ///
-/// 外部キーの ADD CONSTRAINT は 2 文（`NOT VALID` + `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT`）に
+/// 外部キーと CHECK の ADD CONSTRAINT は 2 文（`NOT VALID` + `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT`）に
 /// なるため、出力の文数は入力より増えうる。
 pub fn dsqlize(statements: &[String]) -> anyhow::Result<Vec<String>> {
     transform_all(statements, false)
@@ -128,6 +131,14 @@ enum StatementKind {
     /// `ALTER TABLE [ONLY] ... ADD CONSTRAINT <name> FOREIGN KEY` / 名前の無い
     /// `ADD FOREIGN KEY`（後者は変換時に止める）
     AlterTableAddForeignKey,
+    /// `ALTER TABLE [ONLY] ... ADD CONSTRAINT <name> CHECK` / 名前の無い `ADD CHECK`
+    /// （後者は変換時に止める）
+    AlterTableAddCheck,
+    /// `ALTER TABLE <table> DROP COLUMN <column>`（この形だけ。`IF EXISTS` / `CASCADE` は Other）
+    AlterTableDropColumn,
+    /// `ALTER TABLE <table> ALTER COLUMN <column>` の `SET DEFAULT <式>` / `DROP DEFAULT` /
+    /// `DROP NOT NULL`（`SET NOT NULL` / `TYPE` は DSQL が拒否するので Other）
+    AlterTableAlterColumn,
     /// 機械変換の対象外（手書きへ誘導する）
     Other,
 }
@@ -146,6 +157,12 @@ impl StatementKind {
             // ADD COLUMN より先に見る（外部キーの定義に `ADD COLUMN` という文字列が
             // 入っていても ADD COLUMN と取り違えない）
             Self::AlterTableAddForeignKey
+        } else if is_alter_table_add_check(stmt) {
+            Self::AlterTableAddCheck
+        } else if is_alter_table_drop_column(stmt) {
+            Self::AlterTableDropColumn
+        } else if is_alter_table_alter_column(stmt) {
+            Self::AlterTableAlterColumn
         } else if stmt.starts_with("ALTER TABLE") && stmt.contains("ADD COLUMN") {
             Self::AlterTableAddColumn
         } else {
@@ -174,6 +191,42 @@ fn is_alter_table_add_foreign_key(stmt: &str) -> bool {
         .strip_prefix(" ADD CONSTRAINT ")
         .and_then(take_identifier)
         .is_some_and(|(_, rest)| rest.starts_with(" FOREIGN KEY"))
+}
+
+/// CHECK を足す ALTER TABLE か（名前付きの `ADD CONSTRAINT <name> CHECK` と、名前の無い `ADD CHECK`）。
+fn is_alter_table_add_check(stmt: &str) -> bool {
+    let Some(a) = alter_table_action(stmt) else {
+        return false;
+    };
+    if a.action.starts_with(" ADD CHECK") {
+        return true;
+    }
+    a.action
+        .strip_prefix(" ADD CONSTRAINT ")
+        .and_then(take_identifier)
+        .is_some_and(|(_, rest)| rest.starts_with(" CHECK"))
+}
+
+/// `ALTER TABLE <table> DROP COLUMN <column>` ちょうどの形か（psqldef の表記。`IF EXISTS` /
+/// `CASCADE` / 複数アクションは当てはまらず Other になる）。
+fn is_alter_table_drop_column(stmt: &str) -> bool {
+    alter_table_action(stmt)
+        .filter(|a| !a.only)
+        .and_then(|a| a.action.strip_prefix(" DROP COLUMN "))
+        .and_then(take_identifier)
+        .is_some_and(|(_, rest)| rest.is_empty())
+}
+
+/// `ALTER TABLE <table> ALTER COLUMN <column>` に `SET DEFAULT <式>` / `DROP DEFAULT` /
+/// `DROP NOT NULL` が続く形か（psqldef の表記）。
+fn is_alter_table_alter_column(stmt: &str) -> bool {
+    alter_table_action(stmt)
+        .filter(|a| !a.only)
+        .and_then(|a| a.action.strip_prefix(" ALTER COLUMN "))
+        .and_then(take_identifier)
+        .is_some_and(|(_, rest)| {
+            rest.starts_with(" SET DEFAULT ") || rest == " DROP DEFAULT" || rest == " DROP NOT NULL"
+        })
 }
 
 /// `ALTER TABLE [ONLY] <table>` を読み飛ばした結果。
@@ -211,10 +264,14 @@ fn alter_table_action(stmt: &str) -> Option<AlterTable<'_>> {
 /// を行うことの宣言。false のとき DROP CONSTRAINT は Err にする（検証なしで通さない）。
 fn transform(stmt: &str, with_baseline: bool) -> anyhow::Result<Vec<String>> {
     let stmt = stmt.trim();
-    let out = if StatementKind::of(stmt) == StatementKind::AlterTableAddForeignKey {
-        add_foreign_key(stmt)?
-    } else {
-        vec![transform_one(stmt, with_baseline)?]
+    let out = match StatementKind::of(stmt) {
+        StatementKind::AlterTableAddForeignKey => {
+            add_not_valid_constraint(stmt, AddedConstraint::ForeignKey)?
+        }
+        StatementKind::AlterTableAddCheck => {
+            add_not_valid_constraint(stmt, AddedConstraint::Check)?
+        }
+        _ => vec![transform_one(stmt, with_baseline)?],
     };
     for converted in &out {
         ensure_lint_clean(stmt, converted)?;
@@ -231,11 +288,13 @@ struct Rewrites {
     strip_index_using: bool,
     /// 外部キーの `ADD CONSTRAINT` に `NOT VALID` を付ける
     foreign_key_not_valid: bool,
+    /// CHECK の `ADD CONSTRAINT` に `NOT VALID` を付ける
+    check_not_valid: bool,
 }
 
 /// 1 文を dsql-lint にかけ、求められた書き換えを返す。DSQL が受け付けない文は Err。
 ///
-/// 通す指摘は、意味を変えない書き換えの 3 つだけ。dsql-lint が「直せる」とする指摘でも、
+/// 通す指摘は、意味を変えない書き換え（index の 2 つと、制約の `NOT VALID`）だけ。dsql-lint が「直せる」とする指摘でも、
 /// 意味が変わるもの（SERIAL → IDENTITY、`DESC` の除去、`USING gin` の除去、COLLATE の除去 等）は
 /// Err にして手書きへ誘導する。dsql-lint が解釈できない文も Err（誤検知側に倒す）。
 ///
@@ -251,10 +310,52 @@ fn lint_gate(stmt: &str) -> anyhow::Result<Rewrites> {
             // Fixed は btree（外しても意味が変わらない）。gin 等は FixedWithWarning で来る
             (LintRule::IndexUsing, FixResult::Fixed(_)) => rewrites.strip_index_using = true,
             (LintRule::ForeignKeyNotValid, _) => rewrites.foreign_key_not_valid = true,
+            (LintRule::CheckNotValid, _) => rewrites.check_not_valid = true,
             _ => return Err(lint_error(stmt, &diagnostic)),
         }
     }
     Ok(rewrites)
+}
+
+/// [`lint_migration`] が見つけた、DSQL が受け付けない見込みの文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LintFinding {
+    /// migration の中で何文目か（1 始まり）
+    pub statement_number: usize,
+    /// 文の先頭行（コメントを除く）
+    pub head: String,
+    /// dsql-lint の指摘（英文）
+    pub message: String,
+    /// dsql-lint の提案（英文）
+    pub suggestion: String,
+}
+
+/// migration 1 本（DSQL 方言。手書きを含む）を 1 文ずつ dsql-lint にかけ、指摘を返す。
+///
+/// `diff` の出力ではなく、`apply` に渡す文そのものを見る（CLI の `lint`）。`diff` と違って
+/// 止めるためのものではなく、DSQL に撃つ前に気づくための検査なので、指摘はそのまま返す。
+/// ただし dsql-lint の誤検知と実測で分かっているものは除く:
+///
+/// - `ALTER INDEX ... RENAME TO`: dsql-lint 0.2.22 は ALTER INDEX をすべて非対応とするが、
+///   DSQL は rename を受け付ける（`rename-table` が生成する形。[`crate::rename`] の実測）
+pub fn lint_migration(sql: &str) -> Vec<LintFinding> {
+    let mut findings = Vec::new();
+    for (i, stmt) in split_statements(sql).iter().enumerate() {
+        for diagnostic in lint_sql(stmt) {
+            if diagnostic.rule == LintRule::UnsupportedAlterIndex
+                && keyword_view(stmt).contains(" rename to ")
+            {
+                continue;
+            }
+            findings.push(LintFinding {
+                statement_number: i + 1,
+                head: crate::applier::statement_head(stmt),
+                message: diagnostic.message,
+                suggestion: diagnostic.suggestion,
+            });
+        }
+    }
+    findings
 }
 
 /// dsql-lint の指摘を、手書きへ誘導するエラーにする（指摘の本文は dsql-lint の英文のまま載せる）。
@@ -336,7 +437,20 @@ fn transform_one(stmt: &str, with_baseline: bool) -> anyhow::Result<String> {
             lint_gate(stmt)?;
             Ok(stmt.to_owned())
         }
-        StatementKind::AlterTableAddForeignKey => unreachable!("transform が先に処理する"),
+        StatementKind::AlterTableDropColumn => {
+            // 主キーの列は DSQL が落とせない (`cannot drop primary key column`。2026-12-15 に実測) が、
+            // psqldef はその前に主キーの DROP CONSTRAINT を出すので、そちらで止まる
+            lint_gate(stmt)?;
+            Ok(stmt.to_owned())
+        }
+        StatementKind::AlterTableAlterColumn => {
+            lint_gate(stmt)?;
+            ensure_no_nextval(stmt)?;
+            Ok(stmt.to_owned())
+        }
+        StatementKind::AlterTableAddForeignKey | StatementKind::AlterTableAddCheck => {
+            unreachable!("transform が先に処理する")
+        }
         // psqldef は新規テーブルの CREATE TABLE を schema.sql の記述のまま echo するため、
         // 小文字で書かれた DDL もここに落ちる（分類は psqldef の生成表記に合わせている）
         StatementKind::Other => bail!(
@@ -347,7 +461,14 @@ fn transform_one(stmt: &str, with_baseline: bool) -> anyhow::Result<String> {
     }
 }
 
-/// 外部キーの `ALTER TABLE [ONLY] <table> ADD CONSTRAINT <name> FOREIGN KEY ...` を、DSQL で通る
+/// `NOT VALID` + 検証の 2 文にする制約の種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddedConstraint {
+    ForeignKey,
+    Check,
+}
+
+/// 外部キー・CHECK の `ALTER TABLE [ONLY] <table> ADD CONSTRAINT <name> ...` を、DSQL で通る
 /// 2 文にする:
 ///
 /// 1. `<元の文> NOT VALID` — 制約を足す。この時点から新しい行・更新が検査される
@@ -356,11 +477,12 @@ fn transform_one(stmt: &str, with_baseline: bool) -> anyhow::Result<String> {
 ///
 /// 止める形（手書きへ誘導する）:
 ///
-/// - 名前の無い `ADD FOREIGN KEY`（psqldef は既存の表への列内 `REFERENCES` をこの形で出す。
-///   VALIDATE で指す名前が要るので、schema.sql に名前付きの ALTER TABLE で書いてもらう）
+/// - 名前の無い `ADD FOREIGN KEY` / `ADD CHECK`（psqldef は既存の表への列内 `REFERENCES` や
+///   名前の無い CHECK をこの形で出す。VALIDATE で指す名前が要るので、schema.sql に名前付きで
+///   書いてもらう）
 /// - 既に `NOT VALID` が付いている文、1 文に複数のアクションがある文
-/// - `MATCH ...` と `SET NULL (列)` / `SET DEFAULT (列)`（[`ensure_exportable_foreign_key`]）
-fn add_foreign_key(stmt: &str) -> anyhow::Result<Vec<String>> {
+/// - 外部キーの `MATCH ...` と `SET NULL (列)` / `SET DEFAULT (列)`（[`ensure_exportable_foreign_key`]）
+fn add_not_valid_constraint(stmt: &str, kind: AddedConstraint) -> anyhow::Result<Vec<String>> {
     let parsed = alter_table_action(stmt).and_then(|a| {
         let rest = a.action.strip_prefix(" ADD CONSTRAINT ")?;
         let (_, tail) = take_identifier(rest)?;
@@ -368,35 +490,55 @@ fn add_foreign_key(stmt: &str) -> anyhow::Result<Vec<String>> {
         Some((a.table, name, tail))
     });
     let Some((table, name, tail)) = parsed else {
-        bail!(
-            "名前の無い外部キー (ADD FOREIGN KEY) は機械変換できません (検証の文で制約の名前を\
-             指すため)。schema.sql では、列の定義に REFERENCES を書く代わりに、名前付きの \
-             `ALTER TABLE ONLY \"<schema>\".\"<table>\" ADD CONSTRAINT \"<name>\" FOREIGN KEY (...) \
-             REFERENCES ...` を書いてください:\n{stmt}"
-        );
+        match kind {
+            AddedConstraint::ForeignKey => bail!(
+                "名前の無い外部キー (ADD FOREIGN KEY) は機械変換できません (検証の文で制約の名前を\
+                 指すため)。schema.sql では、列の定義に REFERENCES を書く代わりに、名前付きの \
+                 `ALTER TABLE ONLY \"<schema>\".\"<table>\" ADD CONSTRAINT \"<name>\" FOREIGN KEY (...) \
+                 REFERENCES ...` を書いてください:\n{stmt}"
+            ),
+            AddedConstraint::Check => bail!(
+                "名前の無い CHECK (ADD CHECK) は機械変換できません (検証の文で制約の名前を\
+                 指すため)。schema.sql の表の定義では `CONSTRAINT \"<name>\" CHECK (...)` と名前を\
+                 付けて書いてください:\n{stmt}"
+            ),
+        }
+    };
+    let what = match kind {
+        AddedConstraint::ForeignKey => "外部キー",
+        AddedConstraint::Check => "CHECK",
     };
     let flat = keyword_view(tail);
-    if flat.contains(" not valid") {
+    // CHECK は式の中の文字列に反応しないよう、文の末尾だけを見る
+    let already_not_valid = match kind {
+        AddedConstraint::ForeignKey => flat.contains(" not valid"),
+        AddedConstraint::Check => flat.trim_end().ends_with(" not valid"),
+    };
+    if already_not_valid {
         bail!(
-            "NOT VALID 付きの外部キーは機械変換できません (検証済みかどうかは export に出ないため、\
+            "NOT VALID 付きの{what}は機械変換できません (検証済みかどうかは export に出ないため、\
              schema.sql には NOT VALID なしで書きます。diff が NOT VALID と検証の 2 文に変換します):\n{stmt}"
         );
     }
-    if [", add ", ", drop ", ", alter ", ", validate "]
-        .iter()
-        .any(|k| flat.contains(k))
-    {
+    if has_top_level_comma(tail) {
         bail!(
-            "1 文に複数のアクションがある ALTER TABLE は機械変換できません。外部キーは 1 文に \
+            "1 文に複数のアクションがある ALTER TABLE は機械変換できません。{what}は 1 文に \
              1 つずつ書いてください:\n{stmt}"
         );
     }
-    ensure_exportable_foreign_key(stmt)?;
+    if kind == AddedConstraint::ForeignKey {
+        ensure_exportable_foreign_key(stmt)?;
+    }
     // 2 文にするのは、dsql-lint が NOT VALID を求めたとき。求めないのは dsql-lint がこの形の
-    // 外部キーを見ていないか、DSQL の仕様が変わったかで、どちらも 2 文の前提が崩れているので止める
-    if !lint_gate(stmt)?.foreign_key_not_valid {
+    // 制約を見ていないか、DSQL の仕様が変わったかで、どちらも 2 文の前提が崩れているので止める
+    let rewrites = lint_gate(stmt)?;
+    let wanted = match kind {
+        AddedConstraint::ForeignKey => rewrites.foreign_key_not_valid,
+        AddedConstraint::Check => rewrites.check_not_valid,
+    };
+    if !wanted {
         bail!(
-            "dsql-lint がこの外部キーに NOT VALID を求めませんでした (機械変換は NOT VALID と検証の \
+            "dsql-lint がこの{what}に NOT VALID を求めませんでした (機械変換は NOT VALID と検証の \
              2 文にする前提です)。migration を手書きしてください:\n{stmt}"
         );
     }
@@ -404,6 +546,28 @@ fn add_foreign_key(stmt: &str) -> anyhow::Result<Vec<String>> {
         format!("{stmt} NOT VALID"),
         format!("ALTER TABLE ASYNC {table} VALIDATE CONSTRAINT {name}"),
     ])
+}
+
+/// 括弧・引用識別子・文字列の外に `,` があるか（ALTER TABLE のアクションの区切り）。
+/// 列の並びや CHECK の式の中の `,` には反応しない。
+fn has_top_level_comma(s: &str) -> bool {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match quote {
+            // `""` / `''` は閉じて開くだけなので、状態は同じになる
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => return true,
+                _ => {}
+            },
+        }
+    }
+    false
 }
 
 /// キーワードの判定用に、文を「引用識別子の中身を除き、小文字にし、空白の連続を 1 つにした」形に
@@ -679,7 +843,12 @@ fn ensure_dsql_table(stmt: &str) -> anyhow::Result<()> {
     if lower.contains("references") {
         ensure_exportable_foreign_key(stmt)?;
     }
-    if lower.contains("nextval(") {
+    ensure_no_nextval(stmt)
+}
+
+/// 既定値に nextval() を使っていないことを確認する（CREATE TABLE と `ALTER COLUMN ... SET DEFAULT`）。
+fn ensure_no_nextval(stmt: &str) -> anyhow::Result<()> {
+    if stmt.to_lowercase().contains("nextval(") {
         bail!(
             "nextval() を既定値にした列は機械変換できません (シーケンスの作成を migration に\
              出せないため。連番は UUID 等で代替)。schema.sql を修正してください:\n{stmt}"
@@ -972,6 +1141,40 @@ mod tests {
     }
 
     #[test]
+    fn lint_migration_は手書きの文の指摘を返し_既知の誤検知を除く() {
+        // テーブル再作成パターンと rename-table の形は指摘なし
+        let clean = "-- 再作成\nCREATE TABLE \"public\".\"items_new\" (\"id\" uuid NOT NULL, \"n\" integer NOT NULL DEFAULT 0, CONSTRAINT \"items_new_pkey\" PRIMARY KEY (\"id\"));\n\
+            INSERT INTO \"public\".\"items_new\" (\"id\", \"n\") SELECT \"id\", 0 FROM \"public\".\"items\";\n\
+            DROP TABLE \"public\".\"items\";\n\
+            ALTER TABLE \"public\".\"items_new\" RENAME TO \"items\";\n\
+            ALTER TABLE \"public\".\"items\" RENAME CONSTRAINT \"items_new_pkey\" TO \"items_pkey\";\n\
+            ALTER INDEX \"public\".\"items_new_idx\" RENAME TO \"items_idx\";\n\
+            CREATE INDEX ASYNC \"i\" ON \"public\".\"items\" (\"n\");\n\
+            ALTER TABLE \"public\".\"c\" ADD CONSTRAINT \"f\" FOREIGN KEY (\"p\") REFERENCES \"public\".\"p\" (\"id\") NOT VALID;\n\
+            ALTER TABLE ASYNC \"public\".\"c\" VALIDATE CONSTRAINT \"f\";\n";
+        assert_eq!(lint_migration(clean), vec![]);
+
+        let bad = "ALTER TABLE \"public\".\"items\" ADD COLUMN \"note\" text;\n\
+            -- 同期の index\nCREATE INDEX \"i\" ON \"public\".\"items\" (\"n\");\n\
+            ALTER TABLE \"public\".\"items\" ALTER COLUMN \"n\" SET NOT NULL;\n";
+        let findings = lint_migration(bad);
+        assert_eq!(
+            findings
+                .iter()
+                .map(|f| (f.statement_number, f.head.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (2, "CREATE INDEX \"i\" ON \"public\".\"items\" (\"n\")"),
+                (
+                    3,
+                    "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"n\" SET NOT NULL"
+                ),
+            ]
+        );
+        assert!(findings[0].message.contains("ASYNC"), "{findings:?}");
+    }
+
+    #[test]
     fn lint_gate_は書き換えの要否を返す() {
         assert_eq!(
             lint_gate("CREATE UNIQUE INDEX u ON public.a USING btree (c) WHERE (c IS NOT NULL)")
@@ -980,6 +1183,7 @@ mod tests {
                 index_async: true,
                 strip_index_using: true,
                 foreign_key_not_valid: false,
+                check_not_valid: false,
             }
         );
         assert_eq!(
@@ -1043,6 +1247,60 @@ mod tests {
             "ALTER TABLE ASYNC \"my.s\".\"a b\" VALIDATE CONSTRAINT \"fk \"\"x\"\"\""
         );
         assert!(out[0].ends_with("DEFERRABLE INITIALLY DEFERRED NOT VALID"));
+    }
+
+    #[test]
+    fn dsqlize_は_check_を_not_valid_と_async_validate_の_2_文にする() {
+        // psqldef の出す形 (式の中に ARRAY と文字列)
+        let add = "ALTER TABLE \"public\".\"items\" ADD CONSTRAINT \"items_status_check\" CHECK (status = ANY (ARRAY['a', 'not valid', 'x, drop y']))";
+        assert_eq!(
+            dsqlize(&stmts(&[add])).unwrap(),
+            vec![
+                format!("{add} NOT VALID"),
+                "ALTER TABLE ASYNC \"public\".\"items\" VALIDATE CONSTRAINT \"items_status_check\""
+                    .to_string(),
+            ]
+        );
+        for (stmt, want) in [
+            (
+                "ALTER TABLE \"public\".\"items\" ADD CHECK (n < 100)",
+                "名前の無い CHECK",
+            ),
+            (
+                "ALTER TABLE \"public\".\"items\" ADD CONSTRAINT \"c\" CHECK (n < 100) NOT VALID",
+                "NOT VALID 付き",
+            ),
+            (
+                "ALTER TABLE \"public\".\"items\" ADD CONSTRAINT \"c\" CHECK (n < 100), ADD CONSTRAINT \"d\" CHECK (n > 0)",
+                "複数のアクション",
+            ),
+        ] {
+            let err = dsqlize(&stmts(&[stmt])).unwrap_err().to_string();
+            assert!(err.contains(want), "{want} の説明がない: {err}");
+            assert!(err.contains(stmt), "文が含まれない: {err}");
+        }
+    }
+
+    #[test]
+    fn dsqlize_は列の削除と既定値と_not_null_の解除を通す() {
+        let list = [
+            "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"n\" DROP NOT NULL",
+            "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"n\" SET DEFAULT 5",
+            "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"note\" DROP DEFAULT",
+            "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"status\" SET DEFAULT 'a'",
+            "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"at\" SET DEFAULT now()",
+            "ALTER TABLE \"public\".\"items\" DROP COLUMN \"old\"",
+        ];
+        assert_eq!(dsqlize(&stmts(&list)).unwrap(), stmts(&list));
+        for stmt in [
+            "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"n\" SET NOT NULL",
+            "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"n\" TYPE bigint",
+            "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"n\" SET DEFAULT nextval('s'::regclass)",
+            "ALTER TABLE \"public\".\"items\" DROP COLUMN \"old\" CASCADE",
+        ] {
+            let err = dsqlize(&stmts(&[stmt])).unwrap_err().to_string();
+            assert!(err.contains(stmt), "文が含まれない: {err}");
+        }
     }
 
     #[test]
@@ -1158,8 +1416,8 @@ mod tests {
             "ALTER TABLE \"public\".\"a\" DROP CONSTRAINT \"c\" CASCADE",
             "ALTER TABLE \"public\".\"a\" DROP CONSTRAINT \"c\", ADD COLUMN \"x\" text",
             "ALTER TABLE \"a\" DROP CONSTRAINT \"c\"",
-            // ADD CONSTRAINT は従来どおり Other
-            "ALTER TABLE \"public\".\"a\" ADD CONSTRAINT \"c\" CHECK (x > 0)",
+            // UNIQUE の ADD CONSTRAINT は Other
+            "ALTER TABLE \"public\".\"a\" ADD CONSTRAINT \"c\" UNIQUE (x)",
         ] {
             let err = transform(bad, true).unwrap_err();
             assert!(err.to_string().contains(bad), "文が含まれない: {err}");
@@ -1299,9 +1557,51 @@ mod tests {
                 "ALTER TABLE \"public\".\"items\" DROP CONSTRAINT \"items_status_check\"",
                 AlterTableDropConstraint,
             ),
-            // 外部キー以外の ADD CONSTRAINT は機械変換しない (Other = fail-loud)
-            ("ALTER TABLE a ADD CONSTRAINT c CHECK (x > 0)", Other),
+            (
+                "ALTER TABLE a ADD CONSTRAINT c CHECK (x > 0)",
+                AlterTableAddCheck,
+            ),
+            ("ALTER TABLE a ADD CHECK (x > 0)", AlterTableAddCheck),
+            // 外部キーと CHECK 以外の ADD CONSTRAINT は機械変換しない (Other = fail-loud)
             ("ALTER TABLE a ADD CONSTRAINT c UNIQUE (x)", Other),
+            ("ALTER TABLE a ADD CONSTRAINT c PRIMARY KEY (x)", Other),
+            (
+                "ALTER TABLE \"public\".\"a\" DROP COLUMN \"c\"",
+                AlterTableDropColumn,
+            ),
+            (
+                "ALTER TABLE \"public\".\"a\" DROP COLUMN \"c\" CASCADE",
+                Other,
+            ),
+            (
+                "ALTER TABLE \"public\".\"a\" DROP COLUMN IF EXISTS \"c\"",
+                Other,
+            ),
+            (
+                "ALTER TABLE \"public\".\"a\" DROP COLUMN \"c\", DROP COLUMN \"d\"",
+                Other,
+            ),
+            (
+                "ALTER TABLE \"public\".\"a\" ALTER COLUMN \"c\" SET DEFAULT 'x, DROP COLUMN y'",
+                AlterTableAlterColumn,
+            ),
+            (
+                "ALTER TABLE \"public\".\"a\" ALTER COLUMN \"c\" DROP DEFAULT",
+                AlterTableAlterColumn,
+            ),
+            (
+                "ALTER TABLE \"public\".\"a\" ALTER COLUMN \"c\" DROP NOT NULL",
+                AlterTableAlterColumn,
+            ),
+            // DSQL が拒否する ALTER COLUMN は Other
+            (
+                "ALTER TABLE \"public\".\"a\" ALTER COLUMN \"c\" SET NOT NULL",
+                Other,
+            ),
+            (
+                "ALTER TABLE \"public\".\"a\" ALTER COLUMN \"c\" TYPE bigint",
+                Other,
+            ),
             (
                 "ALTER TABLE ONLY \"public\".\"c\" ADD CONSTRAINT \"c_p_fkey\" FOREIGN KEY (\"p\") REFERENCES \"public\".\"p\" (\"id\")",
                 AlterTableAddForeignKey,
@@ -1315,10 +1615,10 @@ mod tests {
                 "ALTER TABLE \"public\".\"c\" ADD FOREIGN KEY (\"p\") REFERENCES \"public\".\"p\" (\"id\")",
                 AlterTableAddForeignKey,
             ),
-            // 制約の名前が "… FOREIGN KEY" を含むだけの CHECK には反応しない
+            // 制約の名前が "… FOREIGN KEY" を含むだけの CHECK は CHECK として分類する
             (
                 "ALTER TABLE a ADD CONSTRAINT \"x FOREIGN KEY\" CHECK (x > 0)",
-                Other,
+                AlterTableAddCheck,
             ),
             // ONLY 付きの DROP CONSTRAINT は psqldef の表記でないので通さない
             (

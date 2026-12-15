@@ -92,6 +92,14 @@ enum Command {
         #[arg(long, default_value = "migrations")]
         migrations: PathBuf,
     },
+    /// migrations/ の文を dsql-lint にかけ、DSQL が受け付けない見込みの文を一覧する
+    ///
+    /// 手書きの migration を DSQL に撃つ前に確かめるための検査。DB には接続しない。
+    /// 指摘があれば exit 1（`apply` はこの検査を行わない。誤検知で適用が止まらないようにするため）
+    Lint {
+        #[arg(long, default_value = "migrations")]
+        migrations: PathBuf,
+    },
     /// テーブル rename の migration (RENAME 形) を baseline の catalog から機械生成する
     ///
     /// psqldef の diff は rename を DROP + CREATE と見るため、rename はこちらで作る。
@@ -198,6 +206,7 @@ pub async fn run() -> anyhow::Result<()> {
             pg,
         } => diff(&name, &schema, &migrations, &scratch_db, enable_drop, &pg).await,
         Command::Apply { migrations } => apply(&migrations).await,
+        Command::Lint { migrations } => lint(&migrations),
         Command::RenameTable {
             old,
             new,
@@ -217,6 +226,36 @@ pub async fn run() -> anyhow::Result<()> {
         } => export(&db, dsql, check, write.as_deref(), &schema, &pg).await,
         Command::Status => status().await,
     }
+}
+
+/// migrations/ のすべての文を dsql-lint にかける。指摘があれば一覧して Err。
+fn lint(migrations_dir: &Path) -> anyhow::Result<()> {
+    let migrations = applier::load_migrations(migrations_dir)?;
+    let mut count = 0;
+    for migration in &migrations {
+        for finding in dsqlize::lint_migration(&migration.sql) {
+            count += 1;
+            println!(
+                "{} (文 {}): {}\n  → {}\n  | {}",
+                migration.version,
+                finding.statement_number,
+                finding.message,
+                finding.suggestion,
+                finding.head
+            );
+        }
+    }
+    if count > 0 {
+        bail!(
+            "dsql-lint の指摘が {count} 件あります (DSQL が受け付けない見込みの文。誤検知と分かって\
+             いるなら、そのまま apply できます)"
+        );
+    }
+    println!(
+        "指摘なし: {} 本の migration は dsql-lint を通りました",
+        migrations.len()
+    );
+    Ok(())
 }
 
 async fn diff(
@@ -367,7 +406,7 @@ async fn apply(migrations_dir: &Path) -> anyhow::Result<()> {
         }
         if source.is_dsql() {
             println!(
-                "注意: ASYNC index はバックグラウンドで作成されます (status で確認)。外部キーの検証は完了済みです"
+                "注意: ASYNC index はバックグラウンドで作成されます (status で確認)。制約 (外部キー・CHECK) の検証は完了済みです"
             );
         }
     }
@@ -473,7 +512,7 @@ async fn status() -> anyhow::Result<()> {
             println!("  {job_type} {status}: {count}");
         }
     }
-    // 未検証 (NOT VALID) の外部キーは export に出ないので、ここで見せる。検証ジョブが失敗したまま
+    // 未検証 (NOT VALID) の外部キー・CHECK は export に出ないので、ここで見せる。検証ジョブが失敗したまま
     // 残っている・手で NOT VALID のまま足した、のどちらも「既存の行は検査されていない」状態
     let rows = db
         .query_all_raw(Statement::from_string(
@@ -482,13 +521,13 @@ async fn status() -> anyhow::Result<()> {
              FROM pg_constraint c \
              JOIN pg_class t ON c.conrelid = t.oid \
              JOIN pg_namespace n ON t.relnamespace = n.oid \
-             WHERE c.contype = 'f' AND NOT c.convalidated \
+             WHERE c.contype IN ('f', 'c') AND NOT c.convalidated \
              ORDER BY n.nspname, t.relname, c.conname",
         ))
         .await
-        .context("pg_constraint から未検証の外部キーを読めません")?;
+        .context("pg_constraint から未検証の制約を読めません")?;
     if !rows.is_empty() {
-        println!("未検証 (NOT VALID) の外部キー (既存の行は検査されていません):");
+        println!("未検証 (NOT VALID) の制約 (既存の行は検査されていません):");
         for row in rows {
             let schema: String = row.try_get("", "schema")?;
             let table: String = row.try_get("", "table")?;

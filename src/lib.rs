@@ -6,9 +6,9 @@
 //!   [`dsqlize::normalize_export`] に通した形で管理する）
 //! - diff 生成: migrations/ をローカル PG の scratch DB に再生（baseline）し、
 //!   `psqldef --dry-run` の出力を [`dsqlize`] で DSQL 方言へ機械変換する。
-//!   変換できない文（制約付き ADD COLUMN、CHECK / UNIQUE の ADD CONSTRAINT 等）は fail-loud で
+//!   変換できない文（制約付き ADD COLUMN、UNIQUE の ADD CONSTRAINT 等）は fail-loud で
 //!   止まるので手書きに切り替える（DSQL が文を受け付けるかの判定は AWS 公式の dsql-lint に任せる）。
-//!   外部キーの ADD CONSTRAINT は `NOT VALID` +
+//!   外部キーと CHECK の ADD CONSTRAINT は `NOT VALID` +
 //!   `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT` の 2 文に変換する。`DROP CONSTRAINT` は baseline の
 //!   catalog で種別を確認し、DSQL で drop できると実測済みの CHECK / UNIQUE / FOREIGN KEY だけ通す
 //!   （[`dsqlize::dsqlize_with_baseline`]）

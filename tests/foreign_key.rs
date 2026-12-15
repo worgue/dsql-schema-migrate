@@ -15,6 +15,8 @@
 //! - CREATE TABLE の中に書いた外部キーは変換を通るが、正規形でないので `export --check` が
 //!   違いを出す。既存の表への列内 `REFERENCES`（名前の無い `ADD FOREIGN KEY`）は止まる
 //! - `rename-table` が外部キーの名前を追従し、参照元の外部キーを注記する
+//! - CHECK の追加が `NOT VALID` + 検証の 2 文になり、列の既定値の設定・解除、NOT NULL の解除、
+//!   列の削除（`--enable-drop` が要る）が `diff` から `export --check` まで通る
 
 use std::fs;
 use std::path::PathBuf;
@@ -429,4 +431,81 @@ fn 外部キーと_partial_index_は_diff_から_export_まで通る() {
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(env.drop_dbs());
+}
+
+/// psqldef の export は、1 列だけを見る CHECK を列の定義の中に出す。
+const CHILD_CHECKED: &str = r#"CREATE TABLE "public"."child" (
+    "code" text DEFAULT 'none'::text CONSTRAINT child_code_check CHECK (code <> ''::text),
+    "id" uuid NOT NULL,
+    "parent_id" uuid,
+    CONSTRAINT child_pkey PRIMARY KEY ("id")
+);
+"#;
+
+const CHILD_SLIM: &str = r#"CREATE TABLE "public"."child" (
+    "id" uuid NOT NULL,
+    "parent_id" uuid,
+    CONSTRAINT child_pkey PRIMARY KEY ("id")
+);
+"#;
+
+#[test]
+fn check_の追加と列の変更は_diff_から_export_まで通る() {
+    let Some(env) = Env::detect() else {
+        eprintln!(
+            "skip: DSQL_SCHEMA_TEST_PG_HOST が未設定 (ローカル PG + psqldef が要る結合テスト)"
+        );
+        return;
+    };
+
+    // 1. 既存の表に CHECK を足し、既定値を設定し、NOT NULL を外す
+    let v1 = schema(&[CHILD_CHECKED, PARENT, PARENT_CODE_KEY]);
+    let body = env.diff_ok("check_and_columns", &v1, false);
+    assert_eq!(
+        body,
+        [
+            "ALTER TABLE \"public\".\"child\" ALTER COLUMN \"code\" SET DEFAULT 'none';",
+            "ALTER TABLE \"public\".\"child\" ALTER COLUMN \"parent_id\" DROP NOT NULL;",
+            "ALTER TABLE \"public\".\"child\" ADD CONSTRAINT \"child_code_check\" CHECK (code <> '') NOT VALID;",
+            "ALTER TABLE ASYNC \"public\".\"child\" VALIDATE CONSTRAINT \"child_code_check\";",
+        ]
+    );
+    assert_eq!(env.lab_check(), 0, "export --check が違いを出した");
+
+    // 2. 列の削除は --enable-drop なしでは止まり、付けると通る (列に掛かる CHECK ごと落とす)
+    let v2 = schema(&[CHILD_SLIM, PARENT, PARENT_CODE_KEY]);
+    fs::write(env.project.join("schema.sql"), &v2).unwrap();
+    let before = env.migrations();
+    let (code, _, stderr) = env.run(&["diff", "drop_column", "--scratch-db", &env.scratch_db]);
+    assert_ne!(code, 0, "列の削除は --enable-drop なしでは止まるべき");
+    assert!(stderr.contains("--enable-drop"), "{stderr}");
+    assert_eq!(env.migrations(), before);
+    let body = env.diff_ok("drop_column", &v2, true);
+    assert!(
+        body.contains(&"ALTER TABLE \"public\".\"child\" DROP COLUMN \"code\";".to_owned()),
+        "列の削除が無い: {body:?}"
+    );
+    assert_eq!(env.lab_check(), 0, "export --check が違いを出した");
+
+    // 3. 既定値の解除
+    let v3 = v1.replace(" DEFAULT 'none'::text", "");
+    let body = env.diff_ok("restore", &v3, false);
+    assert!(
+        body.iter().all(|l| !l.contains("DEFAULT")),
+        "新しい列に既定値が付いた: {body:?}"
+    );
+    let v4 = v3.replace(
+        "\"parent_id\" uuid,",
+        "\"parent_id\" uuid DEFAULT gen_random_uuid(),",
+    );
+    env.diff_ok("set_default", &v4, false);
+    let body = env.diff_ok("drop_default", &v3, false);
+    assert_eq!(
+        body,
+        ["ALTER TABLE \"public\".\"child\" ALTER COLUMN \"parent_id\" DROP DEFAULT;"]
+    );
+    assert_eq!(env.lab_check(), 0, "export --check が違いを出した");
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(env.drop_dbs());
 }

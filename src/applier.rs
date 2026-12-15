@@ -122,6 +122,11 @@ fn sql_body(stmt: &str) -> &str {
     }
 }
 
+/// 文の先頭行（先頭のコメントと空行を除く）。エラーや検査の結果に、どの文かを示すために使う。
+pub fn statement_head(stmt: &str) -> String {
+    sql_body(stmt).lines().next().unwrap_or("").to_owned()
+}
+
 /// 文を空白区切りの語に分け、各語のバイト範囲を返す。コメント（`--` から行末、`/* ... */`）は
 /// 語に含めず、区切りとして扱う。引用識別子（`"..."`）の中の空白やコメント記号では区切らない。
 ///
@@ -304,7 +309,7 @@ async fn validate_and_wait(db: &DatabaseConnection, sql: &str) -> anyhow::Result
     let head = sql_body(sql).lines().next().unwrap_or("").to_owned();
     wait_for_job(db, &job_id, &head).await.with_context(|| {
         format!(
-            "外部キーの検証に失敗しました (制約は NOT VALID のまま残っています。原因の行を直して\
+            "制約の検証に失敗しました (制約は NOT VALID のまま残っています。原因の行を直して\
              再実行すると、この文からやり直します): {head}"
         )
     })

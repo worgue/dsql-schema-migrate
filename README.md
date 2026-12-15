@@ -14,14 +14,15 @@ Aurora DSQL は「PostgreSQL 互換」だが、`CREATE INDEX ASYNC`・1 トラ�
 - 信頼の源は `schema.sql`（素の PG 方言。psqldef export の正規形で管理する）
 - **diff 生成**: `migrations/` をローカル PostgreSQL の scratch DB に再生（baseline）し、
   `psqldef --dry-run` の出力を DSQL 方言へ機械変換する。変換できない文
-  （制約付き ADD COLUMN、CHECK / UNIQUE の ADD CONSTRAINT 等）は fail-loud で止まるので
-  手書きに切り替える。外部キーの `ADD CONSTRAINT` は `NOT VALID` + `ALTER TABLE ASYNC ...
-  VALIDATE CONSTRAINT` の 2 文に変換する（[外部キー](#外部キー)）。
+  （制約付き ADD COLUMN、UNIQUE / PRIMARY KEY の ADD CONSTRAINT、列の型の変更・`SET NOT NULL` 等）は
+  fail-loud で止まるので手書きに切り替える。外部キーと CHECK の `ADD CONSTRAINT` は `NOT VALID` +
+  `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT` の 2 文に変換する（[外部キー](#外部キー)・
+  [CHECK と列の変更](#check-と列の変更)）。
   「DSQL がその文を受け付けるか」の判定は AWS 公式の
   [dsql-lint](https://github.com/awslabs/aurora-dsql-tools/tree/main/dsql-lint) に任せている
   （SERIAL・配列型・COLLATE・index の `DESC` / `USING gin` 等はここで止まる）。dsql-lint の
-  `--fix` 相当の書き換えは使わず、意味を変えない 3 つ（index の `ASYNC` 化・`USING btree` の除去・
-  外部キーの `NOT VALID`）だけを psqldef の表記のまま行う
+  `--fix` 相当の書き換えは使わず、意味を変えないもの（index の `ASYNC` 化・`USING btree` の除去・
+  外部キーと CHECK の `NOT VALID`）だけを psqldef の表記のまま行う
   `DROP CONSTRAINT` は baseline の catalog で制約の種別を確認し、DSQL で drop できると
   実測済みの CHECK / UNIQUE / FOREIGN KEY 制約だけ通す（PRIMARY KEY は DSQL が拒否するため止める）
 - **適用**: applier が `migrations/*.sql` を 1 文ずつ autocommit で実行する
@@ -86,10 +87,11 @@ lib として使う場合のクレート名は `dsql_schema_migrate`。
 |---|---|---|
 | `diff <name>` | schema.sql + migrations/ + ローカル PG | `migrations/<ts>_<name>.sql`（DSQL 方言） |
 | `apply` | migrations/ + 接続先 env | 適用ログ（DB の `schema_migrations` 更新） |
+| `lint` | migrations/ | dsql-lint の指摘の一覧（手書きの migration の検査。指摘があれば exit 1） |
 | `rename-table <old> <new>` | migrations/ + ローカル PG | `migrations/<ts>_rename_<old>_to_<new>.sql`（RENAME 形） |
 | `rebuild-lab` | schema.sql + ローカル PG | lab DB（entity 生成用） |
 | `export` | 接続先（lab または `--dsql`） | 正規形スキーマ（`--check` でドリフト検査） |
-| `status` | 接続先 env | `schema_migrations` / `sys.jobs`（非同期ジョブ）/ 未検証の外部キー |
+| `status` | 接続先 env | `schema_migrations` / `sys.jobs`（非同期ジョブ）/ 未検証の外部キー・CHECK |
 
 接続先は環境変数で解決する: `DATABASE_URL`（直接 URL）>
 `DSQL_HOST`（IAM 認証。`DSQL_USER` 既定 `admin`、リージョンは `AWS_REGION` 既定
@@ -102,13 +104,14 @@ lib として使う場合のクレート名は `dsql_schema_migrate`。
 2. `dsql-schema-migrate diff <name>` — baseline（migrations/ の再生結果）との差分から
    `migrations/<ts>_<name>.sql` が生成される。機械変換できない変更は fail-loud で
    止まるので、テーブル再作成パターン（新テーブル → データコピー → リネーム）を
-   手書きする。破壊的変更（DROP TABLE 等）は既定でエラー。意図したものだけ `--enable-drop` を付ける
+   手書きする。破壊的変更（DROP TABLE・列の削除等）は既定でエラー。意図したものだけ `--enable-drop` を付ける
    （CHECK / UNIQUE / FOREIGN KEY 制約の `DROP CONSTRAINT` はデータ喪失がないため、ゲートなしで
    生成される）
 3. 生成された migration をレビューする（runner への登録作業は不要。migrations/
-   ディレクトリが正）
-4. `DSQL_HOST=<endpoint> dsql-schema-migrate apply` で適用（外部キーの検証ジョブは完了まで待つ）
-   → `status` で ASYNC index ジョブと未検証の外部キーを確認 → `export --dsql --check` でドリフト検査
+   ディレクトリが正）。migration を手書きしたときは `dsql-schema-migrate lint` で、DSQL が
+   受け付けない文が無いかを先に確かめられる（[手書きの migration の検査](#手書きの-migration-の検査)）
+4. `DSQL_HOST=<endpoint> dsql-schema-migrate apply` で適用（外部キー・CHECK の検証ジョブは完了まで待つ）
+   → `status` で ASYNC index ジョブと未検証の制約を確認 → `export --dsql --check` でドリフト検査
 5. entity 生成が要るプロジェクトは `rebuild-lab` で lab DB を再構築してから生成する
 
 ### 外部キー
@@ -172,6 +175,37 @@ ALTER TABLE ASYNC "public"."child" VALIDATE CONSTRAINT "child_parent_id_fkey";
 - 他の表から参照されている表を手書きで再作成（新テーブル → データコピー → リネーム）するときは、
   参照元の外部キーを先に `DROP CONSTRAINT` し、再作成の後で付け直す（参照されている表の
   `DROP TABLE` は DSQL が拒否する）
+
+### CHECK と列の変更
+
+既存の表への次の変更は、`diff` が機械変換する（DSQL の挙動は 2026-12-15 に実測）。
+
+- **CHECK の追加**: 外部キーと同じく `ADD CONSTRAINT <name> CHECK (...) NOT VALID` と
+  `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT <name>` の 2 文になり、apply が検証ジョブの完了まで待つ
+  （DSQL は `NOT VALID` なしの追加を拒否する）。違反する行があると apply が止まり、制約は NOT VALID の
+  まま残る（`status` に出る。`export --dsql --check` でも `NOT VALID` 付きの違いとして出る）。
+  CHECK の式の変更は `DROP CONSTRAINT` → 追加 → 検証の 3 文になる。schema.sql には名前付きで書く
+  （psqldef の export は、1 列だけを見る CHECK を列の定義の中に
+  `"code" text CONSTRAINT child_code_check CHECK (...)` の形で出す。`export --write` の出力に合わせる）。
+  名前の無い CHECK（`ADD CHECK`）は止まる
+- **既定値の設定・変更・解除**（`ALTER COLUMN ... SET DEFAULT` / `DROP DEFAULT`）と
+  **NOT NULL の解除**（`DROP NOT NULL`）: そのまま 1 文で出る。`SET NOT NULL` と列の型の変更は
+  DSQL が拒否するので止まる（テーブル再作成パターンで手書きする）
+- **列の削除**（`DROP COLUMN`）: データを失うので `--enable-drop` が要る。列に掛かる index は
+  `DROP INDEX` が先に出て、列だけを見る CHECK は列と一緒に落ちる。主キーの列は DSQL が落とせない
+  （主キーの `DROP CONSTRAINT` で `diff` が止まる）
+
+### 手書きの migration の検査
+
+`dsql-schema-migrate lint` は、`migrations/` のすべての文を dsql-lint にかけ、DSQL が受け付けない
+見込みの文（同期の `CREATE INDEX`、`NOT VALID` なしの `ADD CONSTRAINT`、`SET NOT NULL` 等）を一覧する。
+DB には接続しない。指摘があれば exit 1 なので CI に入れられる。
+
+- `diff` が生成した文は生成の時点で同じ検査を通っているので、対象は実質、手書きした migration
+- `apply` はこの検査を行わない（dsql-lint の誤検知で適用が止まらないようにするため）。誤検知と
+  分かっている指摘は、そのまま `apply` してよい
+- dsql-lint 0.2.22 は `ALTER INDEX ... RENAME TO` を非対応と判定するが、DSQL は受け付ける
+  （`rename-table` が生成する形）。この指摘は `lint` が除いている
 
 ### テーブルの rename
 

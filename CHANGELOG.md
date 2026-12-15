@@ -8,6 +8,26 @@ Cargo.toml の version を上げること（semver。1.0 未満は minor が bre
 
 ## [Unreleased]
 
+- feature: 既存の表への CHECK の追加・列の削除・既定値と NOT NULL の変更を `diff` が機械変換する
+  (DSQL は 2026-07-06 と 2026-08-03 に対応した。これまでは止まり、テーブル再作成パターンの手書きが
+  要った)。DSQL の挙動は 2026-12-15 に使い捨てのクラスターで実測し、CLI で diff → apply → status →
+  `export --dsql --check` を通しで確かめた (psqldef は v3.11.26)
+  - CHECK の追加: `ALTER TABLE ... ADD CONSTRAINT <name> CHECK (...)` を、外部キーと同じく
+    `... NOT VALID` と `ALTER TABLE ASYNC ... VALIDATE CONSTRAINT <name>` の 2 文に変換する
+    (DSQL は `NOT VALID` なしの追加を拒否する)。apply は検証ジョブの完了まで待ち、違反する行があると
+    止まる。名前の無い `ADD CHECK`・`NOT VALID` 付きは止める
+  - `ALTER COLUMN ... SET DEFAULT` / `DROP DEFAULT` / `DROP NOT NULL` を通す。`SET NOT NULL` と
+    列の型の変更は DSQL が拒否するので、これまでどおり止まる
+  - `ALTER TABLE ... DROP COLUMN` を通す。データを失うので `--enable-drop` が要る (psqldef が
+    `--enable-drop` なしでは出さない)。主キーの列は DSQL が落とせず、主キーの `DROP CONSTRAINT` で止まる
+  - `status`: 未検証 (NOT VALID) の制約の一覧に CHECK も出す
+  - lib: `dsqlize::dsqlize` / `dsqlize_with_baseline` の出力は、CHECK の追加 1 文につき 2 文になる
+- feature: `lint` サブコマンドを追加。`migrations/` のすべての文を dsql-lint にかけ、DSQL が
+  受け付けない見込みの文を一覧する (手書きの migration の検査用。DB に接続しない。指摘があれば exit 1)。
+  `apply` はこの検査を行わない (誤検知で適用が止まらないようにするため)。dsql-lint 0.2.22 の誤検知と
+  分かっている `ALTER INDEX ... RENAME TO` (DSQL は受け付ける。`rename-table` が生成する形) は除く。
+  lib: `dsqlize::lint_migration` / `LintFinding`、`applier::statement_head` を追加
+
 - feature: `diff` の「DSQL がその文を受け付けるか」の判定を、AWS 公式の
   [dsql-lint](https://github.com/awslabs/aurora-dsql-tools/tree/main/dsql-lint) (0.2.22 に固定) に移した。
   dsql-lint の判定が DSQL の実機と合うことは 2026-12-14 に使い捨てのクラスターで実測した

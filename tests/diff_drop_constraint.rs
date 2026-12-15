@@ -7,7 +7,7 @@
 //!
 //! 確認すること:
 //! - CHECK / UNIQUE の drop は migration が生成され、その文を baseline に流すと制約が消える
-//! - PRIMARY KEY の drop と ADD CONSTRAINT は種別を含むメッセージで止まり、
+//! - PRIMARY KEY の drop と UNIQUE の ADD CONSTRAINT はメッセージを出して止まり、
 //!   migration ファイルが作られない
 //! - `dsqlize_with_baseline` を実 PG に直接かけて、baseline に無い制約は Err、
 //!   引用識別子（大文字混じり）のテーブル名は catalog で解決できる
@@ -198,13 +198,13 @@ fn diff_は_check_と_unique_の_drop_constraint_だけ機械変換する() {
         "止まったのに migration が残っている"
     );
 
-    // ADD CONSTRAINT は従来どおり fail-loud
+    // UNIQUE の ADD CONSTRAINT は fail-loud (CHECK の追加は tests/foreign_key.rs)
     let added = INIT.replace(
         "    CONSTRAINT \"items_code_key\" UNIQUE (\"code\")\n",
-        "    CONSTRAINT \"items_code_key\" UNIQUE (\"code\"),\n    CONSTRAINT \"items_code_check\" CHECK (code <> '')\n",
+        "    CONSTRAINT \"items_code_key\" UNIQUE (\"code\"),\n    CONSTRAINT \"items_status_key\" UNIQUE (\"status\")\n",
     );
-    let (ok, _, stderr) = env.diff("add_check", &added);
-    assert!(!ok, "ADD CONSTRAINT は止まるべき");
+    let (ok, _, stderr) = env.diff("add_unique", &added);
+    assert!(!ok, "UNIQUE の ADD CONSTRAINT は止まるべき");
     assert!(
         stderr.contains("機械変換できない"),
         "メッセージが違う: {stderr}"
