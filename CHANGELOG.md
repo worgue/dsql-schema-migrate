@@ -8,6 +8,8 @@ Cargo.toml の version を上げること（semver。1.0 未満は minor が bre
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/worgue/dsql-schema-migrate/releases/tag/0.5.0) - 2026-12-15
+
 - feature: 既存の表への CHECK の追加・列の削除・既定値と NOT NULL の変更を `diff` が機械変換する
   (DSQL は 2026-07-06 と 2026-08-03 に対応した。これまでは止まり、テーブル再作成パターンの手書きが
   要った)。DSQL の挙動は 2026-12-15 に使い捨てのクラスターで実測し、CLI で diff → apply → status →
